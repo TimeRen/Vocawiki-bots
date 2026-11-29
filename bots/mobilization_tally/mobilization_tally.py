@@ -24,7 +24,7 @@ import pywikibot
 from pywikibot import Page
 from pywikibot.exceptions import EditConflictError
 
-from bots.mobilization_tally.presets import get_preset
+from bots.mobilization_tally.presets import get_preset, is_imported_creation
 from bots.mobilization_tally.update_scoreboard import (add_score_lines, collect_scores,
                                                        rebuild_ranking)
 from bots.mobilization_tally.utils import (CST, adjust, format_points, link_titles,
@@ -153,6 +153,9 @@ def collect_additions(contributions: Sequence[dict], preset,
         stamp = _as_datetime(contribution.get("timestamp"))
         if stamp is None or not in_window(stamp, since, until):
             continue
+        if contribution.get("new") and is_imported_creation(contribution.get("comment")):
+            # 日志里说明一句，免得有人翻着看「这条明明新建了怎么没分」
+            pywikibot.output(f"  - 搬运/导入不算创建：{contribution.get('title')}")
         for category, score in preset.items():
             try:
                 line = score(contribution)

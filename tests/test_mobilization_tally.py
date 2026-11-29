@@ -268,6 +268,74 @@ class ExpandRuleTest(TestCase):
         self.assertIsNone(pr.vj_expand_article(contribution, texts=("x" * 900, "")))
 
 
+class ImportRuleTest(TestCase):
+    """从萌百搬过来的页面不算「创建」（2026-11-30 反馈的 rev 278816）。"""
+
+    # 用户报的那一版原样摘要
+    REPORTED = ("搬运自[[zhmoe:星星，偶尔闪烁|萌娘百科]]，依CC BY-NC-SA 4.0 导入"
+                "(by. [[User:Touhoupikachu]])")
+
+    def test_reported_summary_is_an_import(self):
+        self.assertTrue(pr.is_imported_creation(self.REPORTED))
+
+    def test_other_import_wordings(self):
+        for comment in ("搬运自萌娘百科(by. [[zhmoe:User:某人]])",
+                        "导入自维基百科",
+                        "摘自萌百",
+                        "從萌娘百科導入",
+                        "搬运自 https://zh.wikipedia.org/wiki/某条目",
+                        "导入自 moegirl"):
+            self.assertTrue(pr.is_imported_creation(comment), comment)
+
+    def test_plain_creations_are_not_imports(self):
+        for comment in ("创建页面", "新建条目：某曲", "新建 VOCALOID 歌曲条目",
+                        "移动页面 [[User:甲/同一夜]] 至 [[同一夜]]", "", None):
+            self.assertFalse(pr.is_imported_creation(comment), comment)
+
+    def test_markers_alone_are_not_enough(self):
+        # 「导入」不点站名（导入图片）、「搬运」不点站名（搬自己的沙盒）都不算搬运条目
+        self.assertFalse(pr.is_imported_creation("导入图片"))
+        self.assertFalse(pr.is_imported_creation("搬运页面 [[User:甲/沙盒]] 到主命名空间"))
+
+    def test_imported_song_does_not_score(self):
+        page = FakePage("星星，偶尔闪烁", "{{LyricsKai|original=あ}}",
+                        ["使用VOCALOID的歌曲"])
+        self.assertIsNone(pr.vj_create_song(_contribution(page, comment=self.REPORTED)))
+        self.assertEqual("[[星星，偶尔闪烁]]（+1.50）",
+                         pr.vj_create_song(_contribution(page, comment="创建页面")))
+
+    def test_imported_template_and_article_do_not_score(self):
+        template = FakePage("Template:某P", "", ["P主模板"])
+        contribution = _contribution(template, ns=10, comment=self.REPORTED)
+        self.assertIsNone(pr.vj_create_producer_template(contribution,
+                                                         links=[f"页面{i}" for i in range(20)]))
+        article = FakePage("某P", "x" * 400, ["P主"])
+        self.assertIsNone(pr.vj_create_producer(_contribution(article, comment=self.REPORTED)))
+        weekly = FakePage("周刊UTAU排行榜400", "", [pr.WEEKLY_CATEGORY])
+        self.assertIsNone(pr.vj_create_weekly(_contribution(weekly, comment=self.REPORTED)))
+
+    def test_later_edits_on_an_imported_page_still_score(self):
+        # 搬运之后本人再做的翻译 / 注音 / 扩充仍然是他的工作
+        page = FakePage("星星，偶尔闪烁", "{{LyricsKai|original=あ|translated=译文}}",
+                        ["使用VOCALOID的歌曲"])
+        self.assertTrue(pr.contribution_filter(
+            _contribution(page, new=False, comment=self.REPORTED), new=False),
+            "编辑类项不看摘要：搬运之后本人的编辑照旧算")
+        self.assertEqual("[[星星，偶尔闪烁]]（+0.20）",
+                         pr.vj_furigana(_contribution(page, new=False,
+                                                      comment="歌词注音")))
+
+    def test_collect_additions_skips_imported_creations(self):
+        page = FakePage("星星，偶尔闪烁", "{{LyricsKai|original=あ}}",
+                        ["使用VOCALOID的歌曲"])
+        contribution = _contribution(page, comment=self.REPORTED,
+                                     timestamp=datetime(2026, 12, 2, tzinfo=CST))
+        additions = mt.collect_additions([contribution], {"创建歌曲": pr.vj_create_song},
+                                         datetime(2026, 12, 1, tzinfo=CST),
+                                         datetime(2027, 1, 1, tzinfo=CST))
+        self.assertEqual({}, additions)
+
+
 # ---------------------------------------------------------------- 计分板
 
 class ScoreboardTest(TestCase):

@@ -10,7 +10,9 @@
   * 周刊 20 分，标题含「周刊UTAU排行榜」（U刊）25 分；
   * 大家族模板 每 10 个（蓝链）链接 1 分，至少要 2 个；
   * P主 / 歌姬 / 引擎 / 演唱会等条目 = 有效字节 / 200；
-  * 内容扩充同上，但该笔原始增量要 ≥ 500 字节。
+  * 内容扩充同上，但该笔原始增量要 ≥ 500 字节；
+  * 「搬运自某站 / 导入自某站」的页面不算「创建」——那些条目在源站早就存在
+    （见 `is_imported_creation`）。
 """
 from __future__ import annotations
 
@@ -63,6 +65,21 @@ ARTICLE_CATEGORY_EXCLUDE = {"P主原创角色"}
 TRANSLATION_KEYWORDS = ("翻译歌词", "歌词翻译", "歌詞翻譯", "翻譯歌詞")
 FURIGANA_KEYWORD = "歌词注音"
 EXPAND_KEYWORD = "内容扩充"
+
+# 搬运 / 导入的痕迹：摘要里既写了「搬运/導入/导入/摘自」，又点了站名，才算这一版是
+# 从别处搬来的。只看「导入」不看站名会误伤「导入图片」这类摘要；只看「搬运」不看站名
+# 会误伤「搬运页面 [[User:甲/沙盒]] 到主命名空间」。搬来的页面在萌百上早就存在，
+# 不是这次活动里「创建」的条目，所以「创建…」各项不给分（见 contribution_filter）。
+IMPORT_ACTIONS = ("搬运", "搬運", "导入", "導入", "摘自")
+IMPORT_SITES = ("萌娘百科", "萌百", "zhmoe", "moegirl",
+                "维基百科", "維基百科", "wikipedia", "wiki")
+
+
+def is_imported_creation(comment: str) -> bool:
+    """摘要说明这一版是从别处（通常是萌娘百科）搬来的吗。"""
+    text = (comment or "").lower()
+    return (any(marker in text for marker in IMPORT_ACTIONS)
+            and any(site in text for site in IMPORT_SITES))
 
 
 # ---------------------------------------------------------------- 纯计算（可单测）
@@ -117,10 +134,19 @@ def contribution_filter(c, new: bool = True, ns: int = 0) -> bool:
 
     `new=True` 表示只看新建页面；从用户页移动过来的（编辑摘要「移动页面 … [[User:…]]」）
     也算——那是页面主人常用的做法（见 `/计分板` 的说明表格）。
+
+    摘要写着「搬运自某站 / 导入自某站」的新建不算：那个条目在源站早就存在，
+    搬过来不是「创建」（见 ``is_imported_creation``）。只挡「创建…」各项——
+    `new=False` 的后续编辑（翻译 / 注音 / 内容扩充）仍可能是本人做的，照旧计分。
     """
     comment = c.get("comment") or ""
-    created = c.get("new") or ("移动页面" in comment and "[[User:" in comment)
-    return (not new or created) and c.get("ns") == ns
+    if c.get("ns") != ns:
+        return False
+    if not new:
+        return True
+    if c.get("new") and is_imported_creation(comment):
+        return False
+    return bool(c.get("new") or ("移动页面" in comment and "[[User:" in comment))
 
 
 def is_vj_song(page) -> bool:

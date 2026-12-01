@@ -25,6 +25,15 @@ LEGACY_CATEGORIES = {"创建周刊": "创建榜单"}
 # 计分行里的分数：`（+1.50）` / `(+1.5)`；一行里出现多次时求和（上游就支持一行多个）
 SCORE_RE = re.compile(r"[(（]\s*\+?\s*([0-9]+(?:\.[0-9]+)?)\s*[)）]")
 HEADING_RE = re.compile(r"^(={1,6})\s*(.+?)\s*\1\s*$")
+# 页面上的记分行：`#[[页面]]（+1.50）` / `* [[页面|显示名]]（+1.50）`（缩进、`#*:` 都认）
+SCORE_LINE_RE = re.compile(r"^(?P<bullet>[#*:]+)\s*\[\[(?P<title>[^\]|]+)(?P<rest>[^\]]*)\]\]")
+# 追加时传进来的行还没有列表符号：`[[页面]]（+1.50）`
+PLAIN_LINE_RE = re.compile(r"^\s*[#*:]*\s*\[\[(?P<title>[^\]|]+)")
+# 空行有意义的地方：整理排版时不能碰
+VERBATIM_TAGS = ("<poem", "</poem", "<pre", "</pre", "<nowiki", "</nowiki",
+                 "<syntaxhighlight", "</syntaxhighlight")
+# 「创建一个页面」类类别：同一个页面只记一行（一页只可能被创建一次）
+CREATION_CATEGORY_PREFIX = "创建"
 
 
 # ---------------------------------------------------------------- 用户名 / 节
@@ -198,8 +207,9 @@ def set_section_body(text: str, level: int, title: str, body: str) -> str:
 def rebuild_ranking(ranking_text: str, scoreboard_text: str) -> str:
     """由计分板文本重建排行榜页面（保留导语与其他节）。"""
     scores = collect_scores(scoreboard_text)
-    return set_section_body(ranking_text, USERNAME_SECTION_LEVEL, RANKING_SECTION,
-                            render_ranking(scores))
+    return tighten_layout(
+        set_section_body(ranking_text, USERNAME_SECTION_LEVEL, RANKING_SECTION,
+                         render_ranking(scores)))
 
 
 # ---------------------------------------------------------------- 追加记分行
@@ -266,8 +276,13 @@ def _normalise_category_sections(lines: List[str], body_start: int, body_end: in
 
 
 def _add_lines_to_category(lines: List[str], user: str, category: str,
-                           new_lines: Sequence[str]) -> int:
-    """给某个用户的某个类别追加 `#...` 行，返回实际新增条数（整行相同则跳过）。"""
+                           new_lines: Sequence[str],
+                           redirects: Optional[Dict[str, str]] = None) -> int:
+    """给某个用户的某个类别追加 `#...` 行，返回实际新增条数（整行相同则跳过）。
+
+    「创建…」类别里同一个页面**只记一行**：`--refresh` 重扫历史时，同一页面的分值
+    可能变了（比如有效字节的算法修正过），那会变成第二行、把分数算两遍。
+    """
     found = _find_section(lines, USERNAME_SECTION_LEVEL, username=user)
     if found is None:
         lines.extend(["", f"{'=' * USERNAME_SECTION_LEVEL} "
@@ -287,13 +302,24 @@ def _add_lines_to_category(lines: List[str], user: str, category: str,
     _, cat_start, cat_end = inside
 
     existing = {line.strip().lstrip("#*").strip() for line in lines[cat_start:cat_end]}
+    pages = {_resolve_title(title, redirects)
+             for title in (_line_title(line) for line in lines[cat_start:cat_end])
+             if title}
     added = 0
     payload = []
     for line in new_lines:
         key = line.strip().lstrip("#*").strip()
         if not key or key in existing:
             continue
+        title = _line_title(line)
+        page = _resolve_title(title, redirects) if title else None
+        if _is_creation_category(category) and _line_score(key) == 0:
+            continue                          # 0 分的「创建」行没有意义
+        if page and _is_creation_category(category) and page in pages:
+            continue                          # 这一页已经记过了
         existing.add(key)
+        if page:
+            pages.add(page)
         payload.append("#" + key)
         added += 1
     if payload:
@@ -305,6 +331,136 @@ def _add_lines_to_category(lines: List[str], user: str, category: str,
         if insert_at + len(payload) < len(lines):
             lines[insert_at + len(payload):insert_at + len(payload)] = [""]
     return added
+
+
+def _line_title(line: str) -> Optional[str]:
+    """`#[[页面]]（+1.50）` → `页面`；不是记分行返回 None。
+
+    既要认页面上已经写好的行（带 `#` / `*`），也要认还没加符号的新行。
+    """
+    stripped = (line or "").strip()
+    match = SCORE_LINE_RE.match(stripped) or PLAIN_LINE_RE.match(stripped)
+    return match.group("title").strip() if match else None
+
+
+def _resolve_title(title: str, redirects: Optional[Dict[str, str]]) -> str:
+    """顺着重定向表走到真正承载内容的页面（`A→B→C` 取 `C`，防环）。"""
+    if not redirects:
+        return title
+    name = title
+    for _ in range(8):
+        target = redirects.get(name)
+        if not target or target == name:
+            break
+        name = target
+    return name
+
+
+def _retitle_line(line: str, title: str) -> str:
+    """把记分行里的链接标题换成 `title`，缩进、列表符号、分数原样保留。"""
+    stripped = line.strip()
+    match = SCORE_LINE_RE.match(stripped)
+    if not match:
+        return line
+    indent = line[:len(line) - len(line.lstrip())]
+    return (indent + stripped[:match.start("title")] + title
+            + stripped[match.end("title"):])
+
+
+def _is_creation_category(category: str) -> bool:
+    return (category or "").startswith(CREATION_CATEGORY_PREFIX)
+
+
+def _line_score(line: str) -> float:
+    return sum(float(match.group(1)) for match in SCORE_RE.finditer(line or ""))
+
+
+def normalise_score_lines(lines: List[str],
+                          redirects: Optional[Dict[str, str]] = None) -> int:
+    """整理各用户小节里的记分行，返回改动了几行。
+
+    三件事，都很保守：
+
+    1. **重定向折到目标页**：`#[[大江戸フラワー]]（+1.50）` 改写成
+       `#[[大江户之花]]（+1.50）`——原名只是标题翻译留下的重定向，不是另一个条目。
+    2. **同一个页面只算一次**：「创建…」类别里按折过的页面名去重（一页只可能被创建
+       一次，出现两行必是重复计分：改名/移动之后重扫、标题翻译都会造成这种情况）；
+       其他类别只去掉**完全相同**的行（翻译两次是合法的，两行分数一般不同）。
+    3. **`（+0.00）` 的行删掉**：「创建…」里算出 0 分说明机器人的字节数算塌了，
+       留着只会误导。
+    """
+    changes = 0
+    for user in _usernames(lines):
+        found = _find_section(lines, USERNAME_SECTION_LEVEL, username=user)
+        if found is None:
+            continue
+        _, body_start, body_end = found
+        category: Optional[str] = None
+        seen_exact: set = set()
+        seen_pages: set = set()
+        drop: List[int] = []
+        for index in range(body_start, min(body_end, len(lines))):
+            heading = _heading(lines[index])
+            if heading is not None:
+                category = heading[1] if heading[0] == SCORE_SECTION_LEVEL else None
+                seen_exact, seen_pages = set(), set()
+                continue
+            if category is None:
+                continue
+            title = _line_title(lines[index])
+            if title is None:
+                continue
+            target = _resolve_title(title, redirects)
+            if target != title:
+                lines[index] = _retitle_line(lines[index], target)
+                changes += 1
+            key = lines[index].strip()
+            page = _resolve_title(target, redirects)
+            if _is_creation_category(category):
+                if _line_score(key) == 0 or page in seen_pages:
+                    drop.append(index)
+                    continue
+                seen_pages.add(page)
+            else:
+                if key in seen_exact:
+                    drop.append(index)
+                    continue
+                seen_exact.add(key)
+        for index in reversed(drop):
+            del lines[index]
+            changes += 1
+    return changes
+
+
+def tighten_layout(text: str) -> str:
+    """整理排版：连续空行压成一个、去掉末尾空行。
+
+    机器人以前每轮都会给同一小节多加一个空行（`_add_lines_to_category` 只挪插入点、
+    不删旧空行），几轮下来就堆了 3–4 个，被人手动清过（`diff 287836 → 287908`）。
+    这个 pass 把那次的清理变成常态。`<poem>` / `<pre>` / `<nowiki>` 这类块里的空行
+    有意义，整块跳过。
+    """
+    result: List[str] = []
+    verbatim = False
+    for line in (text or "").split("\n"):
+        lowered = line.lower()
+        if any(tag in lowered for tag in VERBATIM_TAGS):
+            if any(opener in lowered for opener in ("<poem", "<pre", "<nowiki",
+                                                    "<syntaxhighlight")):
+                verbatim = True
+            if any(closer in lowered for closer in ("</poem", "</pre", "</nowiki",
+                                                    "</syntaxhighlight")):
+                verbatim = False
+            result.append(line)
+            continue
+        if not verbatim and not line.strip() and (not result or not result[-1].strip()):
+            continue                         # 上一个也是空行：这条丢掉
+        result.append(line)
+    while result and not result[-1].strip():
+        result.pop()
+    if not result:
+        return ""
+    return "\n".join(result) + "\n"
 
 
 def _usernames(lines: Sequence[str]) -> List[str]:
@@ -331,12 +487,17 @@ def _normalise_legacy_sections(lines: List[str]) -> None:
 
 
 def add_score_lines(scoreboard_text: str,
-                    additions: Dict[str, Dict[str, Sequence[str]]]) -> Tuple[str, int]:
+                    additions: Dict[str, Dict[str, Sequence[str]]],
+                    redirects: Optional[Dict[str, str]] = None) -> Tuple[str, int]:
     """把 `{用户名: {类别: [行]}}` 追加进计分板文本，返回 `(新文本, 新增行数)`。
 
     只追加、不删除也不改顺序；已经存在的同一行会被跳过（重跑不会翻倍）。
-    顺手把改名前的旧标题小节（`创建周刊`）并进现用名（`创建榜单`）——这一轮没有
-    新行时也会做，否则旧小节会一直贴在页面上被重复计分。
+    每轮还顺手做三件清理（这一轮没有新行时也会做，否则页面上会一直留着）：
+
+    * 改名前的旧标题小节（`创建周刊`）并进现用名（`创建榜单`）；
+    * 记分行里的重定向折到目标页、同一页面只算一次、`（+0.00）` 的行删掉
+      （见 ``normalise_score_lines``，`redirects` 由调用方查好传进来）；
+    * 连续空行压成一个（见 ``tighten_layout``）。
     """
     lines = (scoreboard_text or "").split("\n")
     _normalise_legacy_sections(lines)
@@ -347,6 +508,18 @@ def add_score_lines(scoreboard_text: str,
             new_lines = categories.get(category)
             if not new_lines:
                 continue
-            total_added += _add_lines_to_category(lines, user, category, new_lines)
-    text = "\n".join(lines)
+            total_added += _add_lines_to_category(lines, user, category, new_lines,
+                                                  redirects)
+    normalise_score_lines(lines, redirects)
+    text = tighten_layout("\n".join(lines))
     return text, total_added
+
+
+def score_targets(scoreboard_text: str) -> List[str]:
+    """计分板上所有记分行指向的页面标题（去重、保序）——查重定向时用。"""
+    titles: List[str] = []
+    for line in (scoreboard_text or "").split("\n"):
+        title = _line_title(line)
+        if title and title not in titles:
+            titles.append(title)
+    return titles

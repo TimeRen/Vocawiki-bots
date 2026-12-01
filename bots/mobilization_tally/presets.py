@@ -9,10 +9,11 @@
   * 注音 0.2 分；
   * 榜单 20 分，标题含「周刊UTAU排行榜」（U刊）25 分；
   * 大家族模板 每 10 个（蓝链）链接 1 分，至少要 2 个；
-  * P主 / 歌姬 / 引擎 / 演唱会等条目 = 有效字节 / 200；
+  * P主 / 歌姬 / 引擎 / 演唱会等条目 = 有效字节 / 200（不足 100 字节即 0 分，不写行）；
   * 内容扩充同上，但该笔原始增量要 ≥ 500 字节；
   * 「搬运自某站 / 导入自某站」的页面不算「创建」——那些条目在源站早就存在
     （见 `is_imported_creation`）。
+  * 有效字节的折扣按区间算，同一批字节只扣一次（`utils.count_bytes`）。
 """
 from __future__ import annotations
 
@@ -306,13 +307,20 @@ def vj_create_producer_template(contribution, links: Optional[Sequence[str]] = N
 
 
 def vj_create_producer(contribution) -> Optional[str]:
-    """创建 P主 / 歌姬 / 引擎 / 演唱会等条目：有效字节 / 200。"""
+    """创建 P主 / 歌姬 / 引擎 / 演唱会等条目：有效字节 / 200。
+
+    有效字节不足一百分（0.00 分）时返回 None：那种行是字节数算塌了的产物
+    （Pinata 那次把同一批字节扣了两遍），写在计分板上只会误导评委。
+    """
     if not contribution_filter(contribution):
         return None
     page: Page = contribution["page"]
     if not is_article_category(category_names(page)):
         return None
-    return scored_line(page.title(), article_points(count_bytes(page.text or "")))
+    points = article_points(count_bytes(page.text or ""))
+    if points <= 0:
+        return None
+    return scored_line(page.title(), points)
 
 
 def _revision_text(revision) -> str:

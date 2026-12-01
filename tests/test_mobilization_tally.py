@@ -115,6 +115,29 @@ class ByteTest(TestCase):
         text = "{{playlist|" + "y" * 100 + "}}"
         self.assertEqual(round(count_bytes_simple(text) / 2), count_bytes(text))
 
+    def test_nested_mechanical_rows_are_found(self):
+        """作品行套在 `{{Producer}}` 里时也要算得到（只看最外层会一个都数不到）。"""
+        row = "{{Producer Song|name=" + "x" * 396 + "}}"
+        text = "{{Producer|work=" + row + "}}"
+        total, row_bytes = count_bytes_simple(text), count_bytes_simple(row)
+        self.assertEqual(round(total - row_bytes * 3 / 4), count_bytes(text))
+
+    def test_overlapping_templates_are_only_discounted_once(self):
+        """Pinata 的形状：`{{Playlist}}` 里装着作品行，同一批字节不能扣两遍。"""
+        row = "{{Producer Song|name=" + "x" * 296 + "}}"
+        inner = "{{Playlist|" + "\n".join([row] * 5) + "}}"
+        text = "{{Producer|work=" + inner + "}}"
+        total = count_bytes_simple(text)
+        row_bytes = count_bytes_simple(row) * 5
+        only_playlist = count_bytes_simple(inner) - row_bytes   # 包在 playlist 里、不是作品行
+        expected = round(total - row_bytes * 3 / 4 - only_playlist / 2)
+        self.assertEqual(expected, count_bytes(text))
+        self.assertGreater(count_bytes(text), 100, "扣两遍会算成 0（Pinata 那次）")
+
+    def test_producer_song_outside_a_playlist_is_not_halved(self):
+        row = "{{Producer Song|name=" + "x" * 396 + "}}"
+        self.assertEqual(round(count_bytes_simple(row) / 4), count_bytes(row))
+
 
 # ---------------------------------------------------------------- 各项判定
 
@@ -434,6 +457,140 @@ class ScoreboardTest(TestCase):
     def test_normalising_a_clean_scoreboard_changes_nothing(self):
         clean = "== -{[[U:甲|甲]]}- ==\n\n=== 创建榜单 ===\n#[[周刊UTAU排行榜62]]（+25.00）\n"
         self.assertEqual((clean, 0), us.add_score_lines(clean, {}))
+
+
+class RedirectLineTest(TestCase):
+    """记分行指向重定向时折到目标页（2026-12-02 反馈的 `大江戸フラワー`）。"""
+
+    REDIRECTS = {"大江戸フラワー": "大江户之花"}
+
+    def test_redirect_line_is_dropped_when_the_target_is_already_listed(self):
+        text = ("== -{[[U:甲|甲]]}- ==\n\n=== 创建歌曲 ===\n"
+                "#[[大江戸フラワー]]（+1.50）\n#[[大江户之花]]（+1.50）\n"
+                "#[[别的歌]]（+1.50）\n")
+        updated, _ = us.add_score_lines(text, {}, self.REDIRECTS)
+        self.assertNotIn("大江戸フラワー", updated)
+        self.assertEqual(1, updated.count("[[大江户之花]]"), "同一首歌只算一次")
+        self.assertIn("#[[别的歌]]（+1.50）", updated)
+        self.assertEqual(3.0, us.collect_scores(updated)["甲"]["创建歌曲"],
+                         "两首不同的歌 1.50 + 1.50")
+
+    def test_redirect_line_is_rewritten_when_the_target_is_missing(self):
+        text = ("== -{[[U:甲|甲]]}- ==\n\n=== 创建歌曲 ===\n"
+                "#[[大江戸フラワー]]（+1.50）\n")
+        updated, _ = us.add_score_lines(text, {}, self.REDIRECTS)
+        self.assertIn("#[[大江户之花]]（+1.50）", updated)
+        self.assertNotIn("大江戸フラワー", updated)
+
+    def test_rewrite_keeps_pipes_indent_and_multiple_scores(self):
+        text = ("== -{[[U:甲|甲]]}- ==\n\n=== 歌词翻译 ===\n"
+                "* [[大江戸フラワー|花]]（+1.50）（+0.50）\n")
+        updated, _ = us.add_score_lines(text, {}, self.REDIRECTS)
+        self.assertIn("* [[大江户之花|花]]（+1.50）（+0.50）", updated)
+
+    def test_redirect_chain_is_followed(self):
+        text = "== -{[[U:甲|甲]]}- ==\n\n=== 创建歌曲 ===\n#[[A]]（+1.50）\n"
+        updated, _ = us.add_score_lines(text, {}, {"A": "B", "B": "C"})
+        self.assertIn("#[[C]]（+1.50）", updated)
+
+    def test_nothing_happens_without_a_redirect_map(self):
+        text = "== -{[[U:甲|甲]]}- ==\n\n=== 创建歌曲 ===\n#[[大江戸フラワー]]（+1.50）\n"
+        self.assertEqual((text, 0), us.add_score_lines(text, {}))
+
+    def test_normalisation_is_idempotent(self):
+        text = ("== -{[[U:甲|甲]]}- ==\n\n=== 创建歌曲 ===\n"
+                "#[[大江戸フラワー]]（+1.50）\n#[[大江户之花]]（+1.50）\n")
+        once, _ = us.add_score_lines(text, {}, self.REDIRECTS)
+        twice, _ = us.add_score_lines(once, {}, self.REDIRECTS)
+        self.assertEqual(once, twice)
+
+    def test_same_page_twice_in_a_creation_category_is_merged(self):
+        # 「创建…」里同一页只能记一行：--refresh 重扫、分值变了也不会变成两行
+        text = "== -{[[U:甲|甲]]}- ==\n\n=== 创建P主/歌姬/引擎条目 ===\n#[[某P]]（+3.00）\n"
+        updated, added = us.add_score_lines(
+            text, {"甲": {"创建P主/歌姬/引擎条目": ["[[某P]]（+8.00）"]}})
+        self.assertEqual(0, added)
+        self.assertEqual(3.0, us.collect_scores(updated)["甲"]["创建P主/歌姬/引擎条目"])
+
+    def test_same_page_through_a_redirect_is_not_added_again(self):
+        text = "== -{[[U:甲|甲]]}- ==\n\n=== 创建歌曲 ===\n#[[大江户之花]]（+1.50）\n"
+        updated, added = us.add_score_lines(
+            text, {"甲": {"创建歌曲": ["[[大江戸フラワー]]（+1.50）"]}}, self.REDIRECTS)
+        self.assertEqual(0, added)
+        self.assertEqual(1.5, us.collect_scores(updated)["甲"]["创建歌曲"])
+
+    def test_translations_may_still_have_two_lines(self):
+        text = "== -{[[U:甲|甲]]}- ==\n\n=== 歌词翻译 ===\n#[[某歌]]（+1.50）\n"
+        updated, added = us.add_score_lines(text, {"甲": {"歌词翻译": ["[[某歌]]（+2.00）"]}})
+        self.assertEqual(1, added, "同一页翻译两次是合法的两行")
+
+    def test_zero_score_lines_are_dropped(self):
+        text = ("== -{[[U:甲|甲]]}- ==\n\n=== 创建P主/歌姬/引擎条目 ===\n"
+                "#[[Pinata]]（+0.00）\n#[[某P]]（+3.00）\n")
+        updated, _ = us.add_score_lines(text, {})
+        self.assertNotIn("Pinata", updated)
+        self.assertIn("#[[某P]]（+3.00）", updated)
+
+    def test_zero_score_line_is_never_added(self):
+        text = "== -{[[U:甲|甲]]}- ==\n\n=== 创建歌曲 ===\n#[[某歌]]（+1.50）\n"
+        updated, _ = us.add_score_lines(
+            text, {"甲": {"创建P主/歌姬/引擎条目": ["[[小条目]]（+0.00）"]}})
+        self.assertNotIn("小条目", updated)
+
+
+class RedirectMapTest(TestCase):
+    """`mobilization_tally.redirect_map`：批量查重定向（`大江戸フラワー` → `大江户之花`）。"""
+
+    def test_parses_redirects_and_normalised_titles(self):
+        site = mock.Mock()
+        site.simple_request.return_value.submit.return_value = {
+            "query": {"normalized": [{"from": "a_b", "to": "A b"}],
+                      "redirects": [{"from": "A b", "to": "C"}]}}
+        self.assertEqual({"a_b": "C", "A b": "C"}, mt.redirect_map(site, ["a_b"]))
+
+    def test_title_without_a_redirect_is_absent(self):
+        site = mock.Mock()
+        site.simple_request.return_value.submit.return_value = {"query": {"pages": [{}]}}
+        self.assertEqual({}, mt.redirect_map(site, ["某歌"]))
+
+    def test_titles_are_batched(self):
+        site = mock.Mock()
+        site.simple_request.return_value.submit.return_value = {"query": {}}
+        mt.redirect_map(site, [f"页面{i}" for i in range(120)])
+        self.assertEqual(3, site.simple_request.call_count, "50 个一批")
+
+    def test_failure_is_not_fatal(self):
+        site = mock.Mock()
+        site.simple_request.side_effect = RuntimeError("boom")
+        self.assertEqual({}, mt.redirect_map(site, ["某歌"]))
+
+
+class LayoutTest(TestCase):
+    """排版：连续空行压成一个（`diff 287836 → 287908` 那次人工清理变成常态）。"""
+
+    def test_blank_runs_collapse(self):
+        text = "A\n\n\n\nB\n\n\nC\n"
+        self.assertEqual("A\n\nB\n\nC\n", us.tighten_layout(text))
+
+    def test_trailing_blank_lines_are_dropped(self):
+        self.assertEqual("A\n", us.tighten_layout("A\n\n\n"))
+
+    def test_clean_text_is_returned_unchanged(self):
+        clean = "{{../导航}}\n\n导语。\n\n== 排行榜 ==\n\n{| class=\"wikitable\"\n|}\n"
+        self.assertEqual(clean, us.tighten_layout(clean))
+
+    def test_poem_blocks_are_left_alone(self):
+        text = "<poem>\n甲\n\n\n乙\n</poem>\n\n\n后面的。\n"
+        self.assertEqual("<poem>\n甲\n\n\n乙\n</poem>\n\n后面的。\n",
+                         us.tighten_layout(text))
+
+    def test_adding_lines_does_not_pile_up_blank_lines(self):
+        text = "== -{[[U:甲|甲]]}- ==\n\n=== 创建歌曲 ===\n#[[A]]（+1.50）\n"
+        for index in range(4):
+            text, _ = us.add_score_lines(
+                text, {"甲": {"创建歌曲": [f"[[新{index}]]（+1.50）"]}})
+        self.assertNotIn("\n\n\n", text)
+        self.assertEqual(5, text.count("#[["))
 
 
 class RankingTest(TestCase):

@@ -26,7 +26,7 @@ from pywikibot.exceptions import EditConflictError
 
 from bots.mobilization_tally.presets import get_preset, is_imported_creation
 from bots.mobilization_tally.update_scoreboard import (add_score_lines, collect_scores,
-                                                       rebuild_ranking)
+                                                       rebuild_ranking, score_targets)
 from bots.mobilization_tally.utils import (CST, adjust, format_points, link_titles,
                                           set_site)
 
@@ -141,6 +141,47 @@ def in_window(stamp, start: datetime, end: datetime) -> bool:
     return start < stamp <= end
 
 
+def redirect_map(site, titles: Sequence[str]) -> Dict[str, str]:
+    """`{旧标题: 重定向目标}`（不含没有重定向的标题）。
+
+    计分板上的链接可能只是标题翻译留下的重定向（`大江戸フラワー` → `大江户之花`），
+    同一首歌会因此被记两次。批量查一次 `redirects=1`，50 个一批。
+    """
+    resolved: Dict[str, str] = {}
+    batch: List[str] = []
+    for title in dict.fromkeys(title for title in titles if title):
+        batch.append(title)
+        if len(batch) < 50:
+            continue
+        resolved.update(_query_redirects(site, batch))
+        batch = []
+    if batch:
+        resolved.update(_query_redirects(site, batch))
+    return resolved
+
+
+def _query_redirects(site, titles: Sequence[str]) -> Dict[str, str]:
+    try:
+        data = site.simple_request(action="query", titles="|".join(titles),
+                                   redirects="1", formatversion="2").submit()
+    except Exception as exc:                     # noqa: BLE001  查不到就当没有重定向
+        pywikibot.warning(f"查重定向失败（{exc}）")
+        return {}
+    query = (data or {}).get("query") or {}
+    found: Dict[str, str] = {}
+    renamed = {item.get("from"): item.get("to")
+               for item in (query.get("normalized") or []) + (query.get("converted") or [])}
+    for item in query.get("redirects") or []:
+        source, target = item.get("from"), item.get("to")
+        if not source or not target:
+            continue
+        for original, renamed_to in renamed.items():
+            if renamed_to == source:
+                found[original] = target
+        found[source] = target
+    return found
+
+
 def _as_datetime(value) -> Optional[datetime]:
     return parse_timestamp(value)
 
@@ -246,7 +287,12 @@ def run_once(site, target: str = TARGET_DEFAULT, write: bool = False,
             additions[username] = found
         state[username] = now.timestamp()
 
-    scoreboard_text, added = add_score_lines(scoreboard_text, additions)
+    targets = score_targets(scoreboard_text)
+    redirects = redirect_map(site, targets) if targets else {}
+    if redirects:
+        pywikibot.output("计分板上的重定向: "
+                         + "、".join(f"{old} → {new}" for old, new in redirects.items()))
+    scoreboard_text, added = add_score_lines(scoreboard_text, additions, redirects)
     ranking_text = rebuild_ranking(ranking_text, scoreboard_text)
     scores = collect_scores(scoreboard_text)
     pywikibot.output(f"本轮新增 {added} 行；计分板共 {len(scores)} 人")

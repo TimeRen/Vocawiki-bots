@@ -56,6 +56,52 @@ def count_bytes_simple(text: str) -> int:
     return len((text or "").encode("utf-8"))
 
 
+def _all_templates(parsed) -> List:
+    """所有模板，**嵌套的也算**（深度优先）。
+
+    `parsed.templates` 只给最外层：P主 条目把二十多个 `{{Producer Song}}` 包在
+    `{{Producer|…}}` 里，只看外层一个都数不到（Pinata 那次就是这么算成 0 的）。
+    """
+    found = []
+    stack = list(reversed(parsed.templates))
+    while stack:
+        template = stack.pop()
+        found.append(template)
+        stack.extend(reversed(template.templates))
+    return found
+
+
+def _merge_spans(spans) -> List[tuple]:
+    """把区间合并成互不重叠、按起点排好的一串。"""
+    merged: List[tuple] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _without(spans, covering) -> List[tuple]:
+    """`spans` 里没被 `covering` 盖住的部分（两边都要先合并）。"""
+    pieces: List[tuple] = []
+    for start, end in spans:
+        remaining = [(start, end)]
+        for cover_start, cover_end in covering:
+            following = []
+            for left, right in remaining:
+                if cover_end <= left or cover_start >= right:
+                    following.append((left, right))
+                    continue
+                if left < cover_start:
+                    following.append((left, cover_start))
+                if cover_end < right:
+                    following.append((cover_end, right))
+            remaining = following
+        pieces.extend(remaining)
+    return pieces
+
+
 def count_bytes(text: str) -> int:
     """**有效字节数**：原始字节 − 3/4 的机械模板 − 1/2 的 playlist 列表。
 
@@ -63,17 +109,25 @@ def count_bytes(text: str) -> int:
     「没有可查证来源的内容不计」机器人判不了，留给评委；这里只做能自动判定的两项：
     `Producer_Song` / `Album Infobox` / `Tracklist` 是机械填表（沿用上游的 3/4 折扣），
     `{{playlist}}` 里的歌曲 / 专辑列表按一半算。
+
+    两类模板会**套在一起**（P主 条目：`{{Playlist}}` 里装着二十多个 `{{Producer Song}}`），
+    所以按区间算、每批字节只扣一次（取更重的 3/4）——直接把各自的字节数相加会重复扣，
+    Pinata 就因此从 23.53 掉到 0.00（12679 − 10537×3/4 − 10678×1/2 = −563）。
     """
+    text = text or ""
     total = count_bytes_simple(text)
-    parsed = wtp.parse(text or "")
-    quarter = 0
-    for name in QUARTER_TEMPLATES:
-        for found in find_templates(parsed.templates, name):
-            quarter += count_bytes_simple(str(found))
-    half = 0
-    for found in find_templates(parsed.templates, *HALF_TEMPLATES, loose=True):
-        half += count_bytes_simple(str(found))
-    return max(0, round(total - quarter * 3 / 4 - half / 2))
+    if not total:
+        return 0
+    templates = _all_templates(wtp.parse(text))
+    quarter_spans = _merge_spans(
+        [found.span for name in QUARTER_TEMPLATES
+         for found in find_templates(templates, name)])
+    half_spans = _merge_spans(
+        [found.span for found in find_templates(templates, *HALF_TEMPLATES, loose=True)])
+    quarter = sum(count_bytes_simple(text[start:end]) for start, end in quarter_spans)
+    half_only = sum(count_bytes_simple(text[start:end])
+                    for start, end in _without(half_spans, quarter_spans))
+    return max(0, round(total - quarter * 3 / 4 - half_only / 2))
 
 
 def link_titles(text: str) -> List[str]:

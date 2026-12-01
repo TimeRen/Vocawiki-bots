@@ -7,7 +7,7 @@
   * 创建歌曲 1.5 分；
   * 翻译 = `translated` 字节 / 150；
   * 注音 0.2 分；
-  * 周刊 20 分，标题含「周刊UTAU排行榜」（U刊）25 分；
+  * 榜单 20 分，标题含「周刊UTAU排行榜」（U刊）25 分；
   * 大家族模板 每 10 个（蓝链）链接 1 分，至少要 2 个；
   * P主 / 歌姬 / 引擎 / 演唱会等条目 = 有效字节 / 200；
   * 内容扩充同上，但该笔原始增量要 ≥ 500 字节；
@@ -32,9 +32,9 @@ from utils.utils import find_templates, get_links_in_template
 SONG_POINTS = 1.5
 TRANSLATION_BYTES_PER_POINT = 150
 FURIGANA_POINTS = 0.2
-WEEKLY_POINTS = 20
-WEEKLY_U_POINTS = 25
-WEEKLY_U_MARKER = "周刊UTAU排行榜"
+RANKING_POINTS = 20
+RANKING_U_POINTS = 25
+RANKING_U_MARKER = "周刊UTAU排行榜"
 TEMPLATE_LINKS_PER_POINT = 10
 TEMPLATE_MIN_LINKS = 2
 ARTICLE_BYTES_PER_POINT = 200
@@ -51,7 +51,9 @@ SONG_ENGINE_CATEGORIES = {
     "使用X Studio的歌曲", "使用VOICEPEAK的歌曲", "使用VoiSona的歌曲",
     "使用A.I.VOICE的歌曲", "使用ACE Studio的歌曲",
 }
-WEEKLY_CATEGORY = "周刊VOCAL Character & UTAU排行榜"
+# 榜单（周刊 / U刊 / 不定期刊 / 增刊…）都挂在这一个分类下，所以「创建榜单」按它判定。
+# 分类名本身是站点定死的（里面带「周刊」二字），不要改。
+RANKING_CATEGORY = "周刊VOCAL Character & UTAU排行榜"
 # 大家族模板：P主模板直接在 `Category:P主模板`；歌姬模板是 `Category:<歌姬>模板`，
 # 而后者属于 `Category:虚拟歌手模板`（voca.wiki 上没有 moegirl 的「虚拟歌手音乐人模板」）。
 NAVBOX_CATEGORIES = {"P主模板", "虚拟歌手音乐人模板"}
@@ -89,9 +91,9 @@ def translation_points(translated_bytes: int) -> float:
     return adjust(max(0, translated_bytes) / TRANSLATION_BYTES_PER_POINT)
 
 
-def weekly_points(title: str) -> float:
-    """周刊：U刊（`周刊UTAU排行榜…`）25 分，其余 20 分。"""
-    return WEEKLY_U_POINTS if WEEKLY_U_MARKER in (title or "") else WEEKLY_POINTS
+def ranking_points(title: str) -> float:
+    """榜单：U刊（`周刊UTAU排行榜…`）25 分，其余 20 分。"""
+    return RANKING_U_POINTS if RANKING_U_MARKER in (title or "") else RANKING_POINTS
 
 
 def template_points(link_count: int) -> Optional[float]:
@@ -203,14 +205,14 @@ def vj_furigana(contribution) -> Optional[str]:
     return scored_line(page.title(), FURIGANA_POINTS)
 
 
-def vj_create_weekly(contribution) -> Optional[str]:
-    """创建周刊条目：U刊 25 分，其余 20 分。"""
+def vj_create_ranking(contribution) -> Optional[str]:
+    """创建榜单条目（周刊 / U刊 / 不定期刊 / 增刊…）：U刊 25 分，其余 20 分。"""
     if not contribution_filter(contribution):
         return None
     page: Page = contribution["page"]
-    if WEEKLY_CATEGORY not in category_names(page):
+    if RANKING_CATEGORY not in category_names(page):
         return None
-    return scored_line(page.title(), weekly_points(page.title()))
+    return scored_line(page.title(), ranking_points(page.title()))
 
 
 def _is_article_title(site, title: str) -> bool:
@@ -371,7 +373,7 @@ CATEGORY_ORDER = (
     "创建歌曲",
     "歌词翻译",
     "歌词注音",
-    "创建周刊",
+    "创建榜单",
     "创建大家族模板",
     "创建P主/歌姬/引擎条目",
     "内容扩充",
@@ -381,7 +383,7 @@ VJ_2027_WINTER: Preset = {
     "创建歌曲": vj_create_song,
     "歌词翻译": vj_translate,
     "歌词注音": vj_furigana,
-    "创建周刊": vj_create_weekly,
+    "创建榜单": vj_create_ranking,
     "创建大家族模板": vj_create_producer_template,
     "创建P主/歌姬/引擎条目": vj_create_producer,
     "内容扩充": vj_expand_article,

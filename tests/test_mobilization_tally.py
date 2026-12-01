@@ -1,7 +1,7 @@
 """动员令计分（bots/mobilization_tally）的单测：全部离线，不读写维基。
 
 口径对照：`Vocawiki:动员令/2027年冬/计分规则`
-（歌曲 1.5、翻译 字节/150、注音 0.2、周刊 20 或 25、模板 每 10 链接 1 分、
+（歌曲 1.5、翻译 字节/150、注音 0.2、榜单 20 或 25、模板 每 10 链接 1 分、
 P主等条目 字节/200、内容扩充 ≥500 字节）。
 """
 from datetime import datetime, timedelta, timezone
@@ -80,9 +80,9 @@ class ScoreMathTest(TestCase):
     def test_furigana_is_point_two(self):
         self.assertEqual(0.2, pr.FURIGANA_POINTS)
 
-    def test_weekly_is_20_or_25_for_u_issues(self):
-        self.assertEqual(20, pr.weekly_points("周刊VOCAL Character & UTAU排行榜341"))
-        self.assertEqual(25, pr.weekly_points("周刊UTAU排行榜340"))
+    def test_ranking_is_20_or_25_for_u_issues(self):
+        self.assertEqual(20, pr.ranking_points("周刊VOCAL Character & UTAU排行榜341"))
+        self.assertEqual(25, pr.ranking_points("周刊UTAU排行榜340"))
 
     def test_template_counts_ten_links_per_point(self):
         self.assertIsNone(pr.template_points(0))
@@ -179,18 +179,28 @@ class FuriganaRuleTest(TestCase):
         self.assertIsNone(pr.vj_furigana(_contribution(other, new=False, comment="歌词注音")))
 
 
-class WeeklyRuleTest(TestCase):
-    def test_weekly_pages_score_by_title(self):
-        normal = FakePage("周刊VOCAL Character & UTAU排行榜341", "", [pr.WEEKLY_CATEGORY])
-        u_issue = FakePage("周刊UTAU排行榜340", "", [pr.WEEKLY_CATEGORY])
+class RankingRuleTest(TestCase):
+    def test_ranking_pages_score_by_title(self):
+        normal = FakePage("周刊VOCAL Character & UTAU排行榜341", "", [pr.RANKING_CATEGORY])
+        u_issue = FakePage("周刊UTAU排行榜340", "", [pr.RANKING_CATEGORY])
         self.assertEqual("[[周刊VOCAL Character & UTAU排行榜341]]（+20.00）",
-                         pr.vj_create_weekly(_contribution(normal)))
+                         pr.vj_create_ranking(_contribution(normal)))
         self.assertEqual("[[周刊UTAU排行榜340]]（+25.00）",
-                         pr.vj_create_weekly(_contribution(u_issue)))
+                         pr.vj_create_ranking(_contribution(u_issue)))
 
-    def test_other_pages_are_not_weekly(self):
+    def test_irregular_rankings_also_count(self):
+        # 「不定期刊」「增刊」这些也挂在同一个分类下，按普通榜单 20 分
+        page = FakePage("不定期刊MikuMiku排行榜1", "", [pr.RANKING_CATEGORY])
+        self.assertEqual("[[不定期刊MikuMiku排行榜1]]（+20.00）",
+                         pr.vj_create_ranking(_contribution(page)))
+
+    def test_other_pages_are_not_rankings(self):
         page = FakePage("普通条目", "", ["杂项"])
-        self.assertIsNone(pr.vj_create_weekly(_contribution(page)))
+        self.assertIsNone(pr.vj_create_ranking(_contribution(page)))
+
+    def test_category_label_is_榜单(self):
+        self.assertIn("创建榜单", pr.CATEGORY_ORDER)
+        self.assertNotIn("创建周刊", pr.CATEGORY_ORDER)
 
 
 class ProducerTemplateRuleTest(TestCase):
@@ -311,8 +321,8 @@ class ImportRuleTest(TestCase):
                                                          links=[f"页面{i}" for i in range(20)]))
         article = FakePage("某P", "x" * 400, ["P主"])
         self.assertIsNone(pr.vj_create_producer(_contribution(article, comment=self.REPORTED)))
-        weekly = FakePage("周刊UTAU排行榜400", "", [pr.WEEKLY_CATEGORY])
-        self.assertIsNone(pr.vj_create_weekly(_contribution(weekly, comment=self.REPORTED)))
+        ranking = FakePage("周刊UTAU排行榜400", "", [pr.RANKING_CATEGORY])
+        self.assertIsNone(pr.vj_create_ranking(_contribution(ranking, comment=self.REPORTED)))
 
     def test_later_edits_on_an_imported_page_still_score(self):
         # 搬运之后本人再做的翻译 / 注音 / 扩充仍然是他的工作
@@ -376,6 +386,54 @@ class ScoreboardTest(TestCase):
         """评委手写的分（用半角括号、少写小数）也要算进总分。"""
         text = "== -{[[U:甲|甲]]}- ==\n=== 创建歌曲 ===\n#[[A]] (+3)\n"
         self.assertEqual(3.0, us.collect_scores(text)["甲"]["创建歌曲"])
+
+    def test_old_weekly_heading_counts_as_榜单(self):
+        text = "== -{[[U:甲|甲]]}- ==\n=== 创建周刊 ===\n#[[周刊UTAU排行榜62]]（+25.00）\n"
+        self.assertEqual({"创建榜单": 25.0}, us.collect_scores(text)["甲"])
+
+    def test_same_line_in_both_headings_counts_once(self):
+        # 2026-12-01 的计分板：改名后 `创建榜单` 与 `创建周刊` 各写了一遍同一行
+        text = ("== -{[[U:甲|甲]]}- ==\n=== 创建榜单 ===\n#[[周刊UTAU排行榜62]]（+25.00）\n\n"
+                "=== 创建周刊 ===\n#[[周刊UTAU排行榜62]]（+25.00）\n")
+        self.assertEqual({"创建榜单": 25.0}, us.collect_scores(text)["甲"])
+
+    def test_duplicate_lines_within_one_section_still_add_up(self):
+        text = "== -{[[U:甲|甲]]}- ==\n=== 歌词翻译 ===\n#[[A]]（+1.50）\n#[[A]]（+1.50）\n"
+        self.assertEqual(3.0, us.collect_scores(text)["甲"]["歌词翻译"])
+
+    def test_add_lines_renames_the_old_heading(self):
+        text = "== -{[[U:甲|甲]]}- ==\n\n=== 创建周刊 ===\n#[[周刊UTAU排行榜62]]（+25.00）\n"
+        updated, added = us.add_score_lines(text, {"甲": {"创建榜单": ["[[周刊UTAU排行榜63]]（+25.00）"]}})
+        self.assertEqual(1, added)
+        self.assertNotIn("创建周刊", updated)
+        self.assertEqual(1, updated.count("=== 创建榜单 ==="))
+        self.assertIn("#[[周刊UTAU排行榜62]]（+25.00）", updated)
+        self.assertIn("#[[周刊UTAU排行榜63]]（+25.00）", updated)
+
+    def test_two_headings_are_merged_into_one(self):
+        text = ("== -{[[U:甲|甲]]}- ==\n\n=== 创建榜单 ===\n#[[周刊UTAU排行榜62]]（+25.00）\n\n"
+                "=== 创建周刊 ===\n#[[周刊UTAU排行榜62]]（+25.00）\n#[[周刊UTAU排行榜61]]（+25.00）\n")
+        updated, _ = us.add_score_lines(text, {"甲": {"创建榜单": ["[[新榜单]]（+20.00）"]}})
+        self.assertEqual(1, updated.count("=== 创建榜单 ==="))
+        self.assertNotIn("创建周刊", updated)
+        self.assertIn("#[[周刊UTAU排行榜61]]（+25.00）", updated, "旧小节里独有的行要保留")
+        self.assertEqual(1, updated.count("#[[周刊UTAU排行榜62]]（+25.00）"), "重复的行只留一份")
+        self.assertEqual({"创建榜单": 70.0},
+                         us.collect_scores(updated)["甲"], "25 + 25 + 20")
+
+    def test_old_heading_is_cleaned_up_without_new_lines(self):
+        # 这一轮没有新行，也要把 `创建周刊` 收拾成 `创建榜单`（否则会一直重复计分）
+        text = ("== -{[[U:甲|甲]]}- ==\n\n=== 创建榜单 ===\n#[[周刊UTAU排行榜62]]（+25.00）\n\n"
+                "=== 创建周刊 ===\n#[[周刊UTAU排行榜62]]（+25.00）\n")
+        updated, added = us.add_score_lines(text, {})
+        self.assertEqual(0, added)
+        self.assertNotIn("创建周刊", updated)
+        self.assertEqual(1, updated.count("#[[周刊UTAU排行榜62]]（+25.00）"))
+        self.assertEqual(25.0, us.collect_scores(updated)["甲"]["创建榜单"])
+
+    def test_normalising_a_clean_scoreboard_changes_nothing(self):
+        clean = "== -{[[U:甲|甲]]}- ==\n\n=== 创建榜单 ===\n#[[周刊UTAU排行榜62]]（+25.00）\n"
+        self.assertEqual((clean, 0), us.add_score_lines(clean, {}))
 
 
 class RankingTest(TestCase):

@@ -533,9 +533,20 @@ class RedirectLineTest(TestCase):
 
     def test_zero_score_line_is_never_added(self):
         text = "== -{[[U:甲|甲]]}- ==\n\n=== 创建歌曲 ===\n#[[某歌]]（+1.50）\n"
-        updated, _ = us.add_score_lines(
+        updated, added = us.add_score_lines(
             text, {"甲": {"创建P主/歌姬/引擎条目": ["[[小条目]]（+0.00）"]}})
+        self.assertEqual(0, added)
         self.assertNotIn("小条目", updated)
+
+    def test_a_stale_zero_line_does_not_block_the_real_score(self):
+        # Pinata：页面上留着旧的 `（+0.00）`，重算成 23.53 时不能被「同一页面只记一行」挡住
+        text = "== -{[[U:甲|甲]]}- ==\n\n=== 创建P主/歌姬/引擎条目 ===\n#[[某P]]（+0.00）\n"
+        updated, added = us.add_score_lines(
+            text, {"甲": {"创建P主/歌姬/引擎条目": ["[[某P]]（+23.53）"]}})
+        self.assertEqual(1, added)
+        self.assertIn("#[[某P]]（+23.53）", updated)
+        self.assertNotIn("（+0.00）", updated)
+        self.assertEqual(23.53, us.collect_scores(updated)["甲"]["创建P主/歌姬/引擎条目"])
 
 
 class RedirectMapTest(TestCase):

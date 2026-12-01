@@ -501,6 +501,9 @@ def add_score_lines(scoreboard_text: str,
     """
     lines = (scoreboard_text or "").split("\n")
     _normalise_legacy_sections(lines)
+    # 先清一遍再追加：`（+0.00）`、重定向重复行若还留在页面上，「同一页面只记一行」
+    # 会把正确的行也挡在门外（Pinata 重算成 23.53 时就是这样被 0.00 那行挡住的）。
+    normalise_score_lines(lines, redirects)
     total_added = 0
     for user, categories in additions.items():
         for category in [*CATEGORY_ORDER,

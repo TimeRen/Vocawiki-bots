@@ -4,10 +4,12 @@
 判定只依赖站内事实（分类、编辑摘要、正文），不做质量判断——「非机翻」「有来源」这些留给评委。
 
 口径出处（2026-11-21 与用户确认）：
-  * 创建歌曲 1.5 分；
+  * 创建歌曲 1.5 分（歌词写在内联 `{{LyricsKai}}` 里，或放在 `{{歌词:曲名}}`
+    这类独立模板里，都算）；
   * 翻译 = `translated` 字节 / 150；
   * 注音 0.2 分；
-  * 榜单 20 分，标题含「周刊UTAU排行榜」（U刊）25 分；
+  * 榜单 20 分，标题含「周刊UTAU排行榜」（U刊）25 分；榜单按 `Category:榜单` 的
+    分类树判定，`…/门番`、`…/冠军曲` 这类辅助页不算；
   * 大家族模板 每 10 个（蓝链）链接 1 分，至少要 2 个；
   * P主 / 歌姬 / 引擎 / 演唱会等条目 = 有效字节 / 200（不足 100 字节即 0 分，不写行）；
   * 内容扩充同上，但该笔原始增量要 ≥ 500 字节；
@@ -17,6 +19,7 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Callable, Dict, List, Optional, Sequence
 
 import pywikibot
@@ -52,8 +55,27 @@ SONG_ENGINE_CATEGORIES = {
     "使用X Studio的歌曲", "使用VOICEPEAK的歌曲", "使用VoiSona的歌曲",
     "使用A.I.VOICE的歌曲", "使用ACE Studio的歌曲",
 }
-# 榜单（周刊 / U刊 / 不定期刊 / 增刊…）都挂在这一个分类下，所以「创建榜单」按它判定。
-# 分类名本身是站点定死的（里面带「周刊」二字），不要改。
+# 榜单（周刊 / U刊 / 不定期刊 / 增刊 / 外语排行榜 / 年榜…）都挂在 `Category:榜单` 这棵树下面，
+# 所以「创建榜单」按分类树判定（见 `ranking_categories`）。`榜单统计` 那一支放的是
+# 冠军曲 / 门番 / 统计 这类辅助页，不是一期榜单，整体跳过。
+RANKING_ROOT_CATEGORY = "榜单"
+RANKING_AUXILIARY_CATEGORY = "榜单统计"
+RANKING_CATEGORY_DEPTH = 2
+# 查不到分类树时（离线单测、接口故障）用的静态名单：`Category:榜单` 的现有全部子分类。
+RANKING_CATEGORY_FALLBACK = {
+    "周刊VOCAL Character & UTAU排行榜",
+    "Biliboard术力口周榜",
+    "NICONICO VOCALOID SONGS TOP20",
+    "虚拟歌手外语排行榜",
+    "日刊虚拟歌手外语排行榜",
+    "月刊虚拟歌手外语排行榜",
+    "周刊虚拟歌手外语排行榜",
+    "月刊VOCALOID TOP30",
+}
+# 榜单系列的子页面里，这些后缀是辅助页（`…/冠军曲`、`…/冠军曲/旧周刊`、`…/门番`、
+# `…/成就`、`…/片尾环节总结`），不是一期榜单，不给分。
+RANKING_AUXILIARY_SEGMENTS = {"冠军曲", "门番", "成就", "统计", "周刊梗及术语", "片尾环节总结"}
+# 兼容旧代码：单测与文档里还按这个名字引用「主分类」。
 RANKING_CATEGORY = "周刊VOCAL Character & UTAU排行榜"
 # 大家族模板：P主模板直接在 `Category:P主模板`；歌姬模板是 `Category:<歌姬>模板`，
 # 而后者属于 `Category:虚拟歌手模板`（voca.wiki 上没有 moegirl 的「虚拟歌手音乐人模板」）。
@@ -83,6 +105,122 @@ def is_imported_creation(comment: str) -> bool:
     text = (comment or "").lower()
     return (any(marker in text for marker in IMPORT_ACTIONS)
             and any(site in text for site in IMPORT_SITES))
+
+
+# ---------------------------------------------------------------- 歌词来源
+
+# 歌词不一定写在内联的 `{{LyricsKai}}` 里：voca.wiki 上大量条目把歌词放在独立模板中，
+# 正文只写 `{{歌词:曲名}}`（站上有 1.1 万个页面这样写）。这类也必须算歌曲条目。
+# 整个模板名（含 `歌词:` 前缀）都要留着：它对应的页面是 `Template:歌词:曲名`。
+LYRICS_TRANSCLUSION_RE = re.compile(
+    r"\{\{\s*(?:Template\s*:\s*)?((?:歌[词詞]|[Ll]yrics)\s*:\s*[^|}\n]+)")
+
+# 轮询过的页面标题 -> 有没有歌词；一轮 job 一个进程，够用。
+_LYRICS_CACHE: Dict[str, bool] = {}
+
+
+def reset_lyrics_cache() -> None:
+    """清空歌词判定缓存（单测用；也可以在一轮开始时调）。"""
+    _LYRICS_CACHE.clear()
+
+
+def _has_lyrics_kai(text: str) -> bool:
+    return len(find_templates(wtp.parse(text or "").templates, "lyricskai",
+                              loose=True)) > 0
+
+
+def has_lyrics(page) -> bool:
+    """这个页面有没有歌词模板。
+
+    先看内联的 `{{LyricsKai}}`；没有时再看它是不是转写了 `{{歌词:曲名}}` 这类模板
+    （歌词在那个模板里）。转写的一律读一遍目标模板确认里面真有 `LyricsKai`，
+    不靠名字猜——结果按页面标题缓存，没有内联歌词的页面才会多一次请求。
+    """
+    title = page.title()
+    if title in _LYRICS_CACHE:
+        return _LYRICS_CACHE[title]
+    text = page.text or ""
+    found = _has_lyrics_kai(text)
+    if not found:
+        match = LYRICS_TRANSCLUSION_RE.search(text)
+        if match:
+            name = re.sub(r"\s*:\s*", ":", match.group(1).strip())
+            site = get_site() or page.site()
+            try:
+                found = _has_lyrics_kai(Page(site, "Template:" + name).text or "")
+            except Exception as exc:             # noqa: BLE001  读不到就当没有
+                pywikibot.warning(f"{title}：读歌词模板 {name} 失败（{exc}）")
+                return False                         # 不缓存：下次还能再试
+    _LYRICS_CACHE[title] = found
+    return found
+
+
+# ---------------------------------------------------------------- 榜单分类
+
+_RANKING_CATEGORIES: Optional[set] = None
+
+
+def reset_ranking_categories() -> None:
+    """清空榜单分类缓存（单测与手动重跑时用）。"""
+    global _RANKING_CATEGORIES
+    _RANKING_CATEGORIES = None
+
+
+def _subcategories(site, name: str) -> List[str]:
+    """`Category:<name>` 的子分类名（不带前缀）；查不到返回空列表。"""
+    try:
+        return [c.title(with_ns=False)
+                for c in pywikibot.Category(site, name).subcategories()]
+    except Exception as exc:                     # noqa: BLE001  查不到就当没有
+        pywikibot.warning(f"读分类 {name} 的子分类失败（{exc}）")
+        return []
+
+
+def ranking_categories() -> set:
+    """站上所有「榜单」分类名（不带 `Category:` 前缀）。
+
+    从 `Category:榜单` 往下走 `RANKING_CATEGORY_DEPTH` 级，跳过 `榜单统计` 那一支
+    （冠军曲 / 门番 / 统计 这些辅助页挂在那里）。一共十来个请求，一小时一轮无所谓；
+    结果在进程内缓存，查不到时退回静态名单。
+    """
+    global _RANKING_CATEGORIES
+    if _RANKING_CATEGORIES is not None:
+        return _RANKING_CATEGORIES
+    site = get_site()
+    if site is None:                             # 离线（单测）：直接用静态名单
+        _RANKING_CATEGORIES = set(RANKING_CATEGORY_FALLBACK)
+        return _RANKING_CATEGORIES
+    found: set = set()
+    frontier = [RANKING_ROOT_CATEGORY]
+    for _ in range(RANKING_CATEGORY_DEPTH):
+        following: List[str] = []
+        for name in frontier:
+            for child in _subcategories(site, name):
+                if child == RANKING_AUXILIARY_CATEGORY or child in found:
+                    continue
+                found.add(child)
+                following.append(child)
+        frontier = following
+        if not frontier:
+            break
+    _RANKING_CATEGORIES = found or set(RANKING_CATEGORY_FALLBACK)
+    return _RANKING_CATEGORIES
+
+
+def is_auxiliary_ranking_page(title: str) -> bool:
+    """`…/门番`、`…/冠军曲/旧周刊`、`…/片尾环节总结` 这类辅助页（不是一期榜单）。"""
+    segments = (title or "").split("/")[1:]
+    return any(segment.strip() in RANKING_AUXILIARY_SEGMENTS for segment in segments)
+
+
+def is_ranking_page(page) -> bool:
+    """这个页面是不是一期榜单（含周刊 / U刊 / 特刊 / 日刊 / 月刊 / 年榜 / 外语榜…）。"""
+    if is_auxiliary_ranking_page(page.title()):
+        return False
+    categories = category_names(page)
+    if categories & ranking_categories():
+        return True
+    return bool(categories & RANKING_CATEGORY_FALLBACK)
 
 
 # ---------------------------------------------------------------- 纯计算（可单测）
@@ -153,11 +291,14 @@ def contribution_filter(c, new: bool = True, ns: int = 0) -> bool:
 
 
 def is_vj_song(page) -> bool:
-    """歌曲条目：属「使用X的歌曲」分类，并且正文里真的有歌词模板。"""
+    """歌曲条目：属「使用X的歌曲」分类，并且真的能找到歌词。
+
+    歌词可以写在内联的 `{{LyricsKai}}` 里，也可以放在独立模板中由页面转写
+    （`{{歌词:曲名}}`），后者交给 ``has_lyrics`` 去确认。
+    """
     if not (category_names(page) & SONG_ENGINE_CATEGORIES):
         return False
-    parsed = wtp.parse(page.text or "")
-    return len(find_templates(parsed.templates, "lyricskai", loose=True)) > 0
+    return has_lyrics(page)
 
 
 # ---------------------------------------------------------------- 各项判定
@@ -207,11 +348,16 @@ def vj_furigana(contribution) -> Optional[str]:
 
 
 def vj_create_ranking(contribution) -> Optional[str]:
-    """创建榜单条目（周刊 / U刊 / 不定期刊 / 增刊…）：U刊 25 分，其余 20 分。"""
+    """创建榜单条目：U刊 25 分，其余 20 分（暂时也算 20 分的是特刊）。
+
+    榜单系列不止「周刊VOCAL Character & UTAU排行榜」一个：外语排行榜的日刊 / 月刊 /
+    周刊、Biliboard、NICONICO TOP20、月刊 TOP30、年榜……都挂在 `Category:榜单` 下面，
+    由 ``is_ranking_page`` 统一判定；`…/门番`、`…/冠军曲` 这些辅助页不算。
+    """
     if not contribution_filter(contribution):
         return None
     page: Page = contribution["page"]
-    if RANKING_CATEGORY not in category_names(page):
+    if not is_ranking_page(page):
         return None
     return scored_line(page.title(), ranking_points(page.title()))
 

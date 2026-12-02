@@ -139,6 +139,167 @@ class ByteTest(TestCase):
         self.assertEqual(round(count_bytes_simple(row) / 4), count_bytes(row))
 
 
+class LyricsTransclusionTest(TestCase):
+    """歌词放在独立模板里（`{{歌词:曲名}}`）也算歌曲——2026-12-02 反馈的
+    `爱的赋格曲/根気P` 就是这样，那些页面正文里没有内联 `{{LyricsKai}}`。"""
+
+    def setUp(self):
+        pr.reset_lyrics_cache()
+
+    def _page(self, text, categories=("使用VOCALOID的歌曲",), title="爱的赋格曲/根気P"):
+        return FakePage(title, text, list(categories))
+
+    def test_inline_lyrics_kai_is_enough(self):
+        page = self._page("{{LyricsKai|original=あ}}")
+        self.assertTrue(pr.has_lyrics(page))
+
+    def test_transcluded_lyrics_template_counts(self):
+        page = self._page("== 歌词 ==\n{{歌词:爱的赋格曲}}")
+        with mock.patch.object(pr, "Page") as page_class:
+            page_class.return_value.text = "{{LyricsKai|original=あ}}"
+            self.assertTrue(pr.has_lyrics(page))
+        self.assertEqual("Template:歌词:爱的赋格曲", page_class.call_args.args[1])
+
+    def test_other_spellings_of_the_transclusion(self):
+        for text in ("{{歌詞:某歌}}", "{{Lyrics:某歌}}", "{{Template:歌词:某歌}}"):
+            pr.reset_lyrics_cache()
+            page = self._page(text, title="页面" + text)
+            with mock.patch.object(pr, "Page") as page_class:
+                page_class.return_value.text = "{{LyricsKai|original=あ}}"
+                self.assertTrue(pr.has_lyrics(page), text)
+
+    def test_transcluded_template_without_lyrics_is_rejected(self):
+        page = self._page("{{歌词:某歌}}")
+        with mock.patch.object(pr, "Page") as page_class:
+            page_class.return_value.text = "只有说明文字。"
+            self.assertFalse(pr.has_lyrics(page))
+
+    def test_missing_transcluded_template_is_rejected(self):
+        page = self._page("{{歌词:不存在的歌}}")
+        with mock.patch.object(pr, "Page") as page_class:
+            page_class.side_effect = RuntimeError("no such page")
+            self.assertFalse(pr.has_lyrics(page))
+
+    def test_result_is_cached(self):
+        page = self._page("{{歌词:爱的赋格曲}}")
+        with mock.patch.object(pr, "Page") as page_class:
+            page_class.return_value.text = "{{LyricsKai|original=あ}}"
+            pr.has_lyrics(page)
+            pr.has_lyrics(page)
+        self.assertEqual(1, page_class.call_count, "同一个页面只查一次")
+
+    def test_a_transcluded_lyrics_song_scores_1_5(self):
+        page = self._page("{{歌词:爱的赋格曲}}")
+        with mock.patch.object(pr, "Page") as page_class:
+            page_class.return_value.text = "{{LyricsKai|original=あ}}"
+            self.assertEqual("[[爱的赋格曲/根気P]]（+1.50）",
+                             pr.vj_create_song(_contribution(page)))
+
+    def test_transcluded_lyrics_without_the_engine_category_is_not_a_song(self):
+        page = self._page("{{歌词:爱的赋格曲}}", categories=("日本音乐作品",))
+        self.assertFalse(pr.is_vj_song(page))
+
+
+class RankingCategoryTest(TestCase):
+    """榜单按 `Category:榜单` 的分类树判定（2026-12-02 反馈的
+    `周刊虚拟歌手外语排行榜112`），辅助页（`/门番`、`/冠军曲` …）不算。"""
+
+    def setUp(self):
+        pr.reset_ranking_categories()
+
+    def tearDown(self):
+        pr.reset_ranking_categories()
+
+    def test_foreign_ranking_counts_20(self):
+        page = FakePage("周刊虚拟歌手外语排行榜112", "", ["周刊虚拟歌手外语排行榜"])
+        self.assertEqual("[[周刊虚拟歌手外语排行榜112]]（+20.00）",
+                         pr.vj_create_ranking(_contribution(page)))
+
+    def test_u_issue_still_counts_25(self):
+        page = FakePage("周刊UTAU排行榜340", "", ["周刊VOCAL Character & UTAU排行榜"])
+        self.assertEqual("[[周刊UTAU排行榜340]]（+25.00）",
+                         pr.vj_create_ranking(_contribution(page)))
+
+    def test_special_issue_is_20_for_now(self):
+        page = FakePage("虚拟歌手外语排行榜特刊12", "", ["虚拟歌手外语排行榜"])
+        self.assertEqual("[[虚拟歌手外语排行榜特刊12]]（+20.00）",
+                         pr.vj_create_ranking(_contribution(page)))
+
+    def test_auxiliary_subpages_are_not_rankings(self):
+        for title in ("周刊VOCAL Character & UTAU排行榜/门番",
+                      "周刊VOCAL Character & UTAU排行榜/冠军曲/旧周刊",
+                      "周刊虚拟歌手外语排行榜/成就",
+                      "Biliboard术力口周榜/片尾环节总结",
+                      "NICONICO VOCALOID SONGS TOP20/冠军曲"):
+            page = FakePage(title, "", ["周刊VOCAL Character & UTAU排行榜"])
+            self.assertIsNone(pr.vj_create_ranking(_contribution(page)), title)
+            self.assertTrue(pr.is_auxiliary_ranking_page(title), title)
+
+    def test_regular_slash_titles_still_count(self):
+        # `Biliboard术力口周榜/第1期` 这种是真正的一期
+        page = FakePage("Biliboard术力口周榜/第1期", "", ["Biliboard术力口周榜"])
+        self.assertEqual("[[Biliboard术力口周榜/第1期]]（+20.00）",
+                         pr.vj_create_ranking(_contribution(page)))
+
+    def test_unrelated_page_is_not_a_ranking(self):
+        page = FakePage("某条目", "", ["日本音乐作品"])
+        self.assertIsNone(pr.vj_create_ranking(_contribution(page)))
+
+
+class RankingCategoriesWalkTest(TestCase):
+    """`ranking_categories()` 走分类树：收录子分类，跳过 `榜单统计`。"""
+
+    def setUp(self):
+        pr.reset_ranking_categories()
+
+    def tearDown(self):
+        pr.reset_ranking_categories()
+
+    def _fake_page(self, mapping):
+        def factory(site, name):
+            category = mock.Mock()
+            category.subcategories.return_value = [FakeCategory(kid)
+                                                  for kid in mapping.get(name, [])]
+            return category
+        return factory
+
+    def test_tree_is_walked_two_levels(self):
+        mapping = {
+            "榜单": ["榜单统计", "虚拟歌手外语排行榜", "Biliboard术力口周榜"],
+            "虚拟歌手外语排行榜": ["周刊虚拟歌手外语排行榜", "日刊虚拟歌手外语排行榜"],
+        }
+        with mock.patch.object(pr, "get_site", return_value="site"), \
+                mock.patch.object(pr.pywikibot, "Category",
+                                  side_effect=self._fake_page(mapping)):
+            found = pr.ranking_categories()
+        self.assertIn("虚拟歌手外语排行榜", found)
+        self.assertIn("周刊虚拟歌手外语排行榜", found)
+        self.assertIn("Biliboard术力口周榜", found)
+        self.assertNotIn("榜单统计", found, "辅助页那一支要跳过")
+        self.assertNotIn("榜单", found)
+
+    def test_result_is_cached(self):
+        calls = []
+
+        def factory(site, name):
+            calls.append(name)
+            category = mock.Mock()
+            category.subcategories.return_value = []
+            return category
+
+        with mock.patch.object(pr, "get_site", return_value="site"), \
+                mock.patch.object(pr.pywikibot, "Category", side_effect=factory):
+            pr.ranking_categories()
+            pr.ranking_categories()
+        self.assertEqual(1, len(calls), "第二次用缓存")
+
+    def test_falls_back_to_the_static_list_when_offline(self):
+        with mock.patch.object(pr, "get_site", return_value=None):
+            found = pr.ranking_categories()
+        self.assertEqual(set(pr.RANKING_CATEGORY_FALLBACK), found)
+        self.assertIn("周刊虚拟歌手外语排行榜", found)
+
+
 # ---------------------------------------------------------------- 各项判定
 
 class SongRuleTest(TestCase):

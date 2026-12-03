@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """《周刊UTAU排行榜》数字 / 权重求解与整页表结构校验（纯函数，无网络、无 Qt）。
 
-从桌面工具 `Vocawiki-create-tool` 的 `utils/chart_recognize.py`（2026-12-03 的 #64 修复版）
+从桌面工具 `Vocawiki-create-tool` 的 `utils/chart_recognize.py`（2026-12-03 的 #65 修复版）
 移植。核心是站上的计分公式：
 
 * 2008 规则：`得点 = 再生 + 评论×评论权重 + 收藏×20`（收藏权重固定 20）；
@@ -12,6 +12,10 @@
 区间中值纠正；`verify_row()` 用同一判据判对错 —— 只要存在合理权重能解释这一行，
 就不因为「权重那格印错」把整行数字清掉（#64 的根因）。
 
+用户 2026-12-03 的 #65 又补了两件事：抄脏的权重（`×0.94` / `12.92` / `0.9`）统一过
+`clean_weight()` 洗成两位小数或丢掉；`merge_table()` / `fill_from_table()` 覆盖数字前先
+核对曲名，避免整页表名次读串一位就把整列数字搬到别的曲子上。
+
 字段名与 create-tool 一致，用「榜单」页的中文列名（`本周` / `曲名` / `得点` / …）；
 内部键（如 `_表名次`）以下划线开头，不写进条目。
 
@@ -19,11 +23,13 @@
 """
 from __future__ import annotations
 
+import difflib
 import logging
 import re
+import unicodedata
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from .text import looks_like_cover
+from .text import core_title, looks_like_cover, title_match_key
 
 # 权重的合理范围（画面上印的那些值都在里面；超出就是读错了）
 WEIGHT_BOUNDS = {"评论权重": (0.30, 1.20), "收藏权重": (5.0, 40.0),
@@ -39,6 +45,47 @@ WEIGHT_MATCH_SLACK = 0.006
 
 NUMBER_FIELDS = ("得点", "再生", "评论", "收藏")
 SECTION_EXTRA = "番外"
+
+
+def clean_weight(value: object, kind: str = "评论权重") -> str:
+    """画面/模型抄来的权重 → 干净的两位小数；不可信返回 `""`（用户 2026-12-03 的 #65）。
+
+    #65 的自动结果里出现了 `×0.94`、`12.92`、`6.31` 这类值：`×` 是卡片上印的前缀被
+    原样抄了下来，越界值是读花/串行造成的。这里统一：
+
+    * 去掉 `×` / `✕` / `x` / `倍` / 全角字符 / 空格；
+    * 解析失败或超出 `WEIGHT_BOUNDS` → 空串（宁可留空让 `solve_weight()` 重算）；
+    * 统一成两位小数（站上 `/00` 的写法，`0.9` → `0.90`）。
+    """
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    text = unicodedata.normalize("NFKC", text)
+    text = re.sub(r"[×✕✗xXｘＸ*＊\s]", "", text)
+    text = text.replace("倍", "").replace("％", "").replace("%", "")
+    text = text.strip(":：=＝")
+    if not text:
+        return ""
+    try:
+        number = float(text)
+    except ValueError:
+        return ""
+    bounds = WEIGHT_BOUNDS.get(kind)
+    if bounds is not None and not bounds[0] <= number <= bounds[1]:
+        return ""
+    return f"{number:.2f}"
+
+
+def _clean_row_weights(row: dict) -> None:
+    """把一行里的四个权重都过一遍 `clean_weight()`（空的直接删掉）。"""
+    for kind in ("评论权重", "收藏权重", "再生权重", "点赞权重"):
+        if kind not in row:
+            continue
+        value = clean_weight(row.get(kind), kind)
+        if value:
+            row[kind] = value
+        else:
+            row.pop(kind, None)
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -216,10 +263,19 @@ def apply_weights(rows: Sequence[dict], rule: str = "") -> Dict[str, list]:
     """把 `solve_weight()` 的结果写回行里（印刷值在解区间内就原样保留）→ 修正了几行。
 
     只在**行里已经有得点/再生/评论**时才有意义；缺材料的行不动（留给重读/补读）。
+    写回前先用 `clean_weight()` 把抄脏的印刷值（`×0.94` / `0.9` / 越界值）洗干净，
+    这样 `keep` 下来的一定是两位小数（#65：`×0.94` 曾被原样写进条目）。
     """
     fixed: List[str] = []
     kept = 0
     for row in rows or []:
+        printed_raw = str(row.get("评论权重") or "").strip()
+        if printed_raw:
+            printed_clean = clean_weight(printed_raw, "评论权重")
+            if printed_clean:
+                row["评论权重"] = printed_clean
+            else:
+                row.pop("评论权重", None)          # 越界 / 认不出：让 solve_weight 重算
         solved = solve_weight(row, rule)
         if not solved["weight"]:
             continue
@@ -335,11 +391,20 @@ def verify_row(row: dict, rule: str = "") -> Tuple[Optional[bool], str]:
 def repair_row(row: dict, rule: str = "") -> str:
     """尽量把这一行修到自洽 → 返回修了什么（`""` = 没动）。
 
-    只做**不改语义**的动作：把抄反的 得点/再生 换回来、按公式纠正评论权重、
-    丢掉超出范围的其它权重让 `derive_weights()` 重算。改不好就交给重读那一张卡
-    （纯后处理层没有重读环节，会写进审计报告）。
+    只做**不改语义**的动作：把抄反的 得点/再生 换回来、把 `×0.94` 这类抄脏的权重洗成
+    两位小数、按公式纠正评论权重、丢掉超出范围的其它权重让 `derive_weights()` 重算。
+    改不好就交给重读那一张卡（纯后处理层没有重读环节，会写进审计报告）。
     """
     changed: List[str] = []
+    printed = str(row.get("评论权重") or "").strip()
+    if printed:
+        cleaned = clean_weight(printed, "评论权重")
+        if not cleaned:
+            row.pop("评论权重", None)
+            changed.append("丢掉不可信的评论权重")
+        elif cleaned != printed:
+            row["评论权重"] = cleaned
+            changed.append("清洗评论权重")
     if _number(row.get("得点")) is not None and _number(row.get("再生")) is not None \
             and _number(row.get("得点")) < _number(row.get("再生")):
         swapped = dict(row)
@@ -350,11 +415,16 @@ def repair_row(row: dict, rule: str = "") -> str:
             row["再生"] = swapped["再生"]
             changed.append("交换得点/再生")
     for name in ("收藏权重", "点赞权重", "再生权重"):
-        value = _number(row.get(name))
-        low, high = WEIGHT_BOUNDS[name]
-        if value is not None and not low <= value <= high:
+        if name not in row:
+            continue
+        raw = str(row.get(name) or "").strip()
+        cleaned = clean_weight(raw, name)
+        if not cleaned:
             row.pop(name, None)
-            changed.append(f"丢掉越界的{name}")
+            changed.append(f"丢掉不可信的{name}")
+        elif cleaned != raw:
+            row[name] = cleaned
+            changed.append(f"清洗{name}")
     solved = solve_weight(row, rule)
     if solved["source"] == "solved" and solved["weight"]:
         row["评论权重"] = solved["weight"]
@@ -567,6 +637,31 @@ def sanitize_table(table: Dict[str, dict], rule: str = "",
     return {str(number): row for number, row in kept.items()}
 
 
+def _title_similarity(left: object, right: object) -> float:
+    """两段曲名的相似度（0～1，先各自清洗再比）。"""
+    first = title_match_key(core_title(str(left or "")))
+    second = title_match_key(core_title(str(right or "")))
+    if not first or not second:
+        return 0.0
+    if first == second:
+        return 1.0
+    return difflib.SequenceMatcher(None, first, second).ratio()
+
+
+def _table_row_matches(row: dict, source: dict) -> bool:
+    """整页表这一行与卡片行是不是同一首曲子（两边都有曲名时才判断）。
+
+    用户 2026-12-03（#65）：以前 `merge_table()` / `fill_from_table()` **只按名次**
+    就把表里的数字盖到行上，表里名次读串一位就会把整列数字搬到别的曲子上
+    （#65 的 `自分ルール` 被改成第 61 名、主榜 6/9 拿到番外的数字都有这个因素）。
+    """
+    mine = str(row.get("曲名") or "").strip()
+    theirs = str(source.get("曲名") or "").strip()
+    if not mine or not theirs:
+        return True                                # 缺一边就没法判断，保持原行为
+    return _title_similarity(mine, theirs) >= 0.5
+
+
 def fill_from_table(rows: Sequence[dict], table: Dict[str, dict],
                     rule: str = "") -> int:
     """按**最终名次**把整页表的数字回填到行上 → 回填了几行。
@@ -575,11 +670,15 @@ def fill_from_table(rows: Sequence[dict], table: Dict[str, dict],
     以前的 `merge_table()` 跑在 `align()` 之前，那几行当时还没有名次，于是永远补不上。
     现在在 `align()` 之后、按最终名次再回填一次。
 
+    用户 2026-12-03（#65）：回填前先核对曲名（`_table_row_matches()`），名次读串时
+    不把邻行的数字搬过来；权重过一遍 `clean_weight()`。
+
     `rule` 目前不参与回填（保留参数是为了与 create-tool 的签名一致，以后按规则过滤用）。
     """
     if not table:
         return 0
     filled = 0
+    blocked = 0
     fields = ("得点", "再生", "评论", "收藏", "点赞",
               "评论权重", "收藏权重", "再生权重")
     for row in rows or []:
@@ -591,14 +690,23 @@ def fill_from_table(rows: Sequence[dict], table: Dict[str, dict],
         source = table.get(str(int(number)))
         if not source:
             continue
+        if not _table_row_matches(row, source):
+            blocked += 1
+            logging.info("榜单：整页表第%d名的曲名与这一行差太多（%s / %s），不回填",
+                         int(number), source.get("曲名"), row.get("曲名"))
+            continue
         for name in fields:
             value = str(source.get(name) or "").strip()
+            if name in WEIGHT_BOUNDS:
+                value = clean_weight(value, name)
             if value:
                 row[name] = value
         row["_表名次"] = str(int(number))
         filled += 1
     if filled:
         logging.info("榜单：按整页排名表补全%d行的数字（这些卡片本身没读到或读花）", filled)
+    if blocked:
+        logging.info("榜单：%d行的整页表曲名对不上，未回填（避免把邻行的数字搬过来）", blocked)
     return filled
 
 
@@ -611,11 +719,15 @@ def merge_table(rows: Sequence[dict], table: Dict[str, dict]) -> Dict[str, int]:
     * 卡片与表都通过校验但数字不同 → 仍然以表为准，但记一条日志方便事后核对；
     * 表里没有（TOPIC、番外、名次 >100 的 PICKUP）→ 保留卡片值，交给
       `verify_row()` 的等式校验与补读。
+
+    用户 2026-12-03（#65）：先核对曲名再覆盖（名次读串时不把数字搬到别的曲子上），
+    权重过一遍 `clean_weight()`（`×0.94` → `0.94`）。
     """
     if not table:
-        return {"over": 0, "conflict": 0}
+        return {"over": 0, "conflict": 0, "blocked": 0}
     over = 0
     conflict = 0
+    blocked = 0
     fields = ("得点", "再生", "评论", "收藏", "点赞", "评论权重", "收藏权重", "再生权重")
     for row in rows or []:
         if _is_extra(row):
@@ -626,10 +738,17 @@ def merge_table(rows: Sequence[dict], table: Dict[str, dict]) -> Dict[str, int]:
         source = table.get(str(int(rank)))
         if not source:
             continue
+        if not _table_row_matches(row, source):
+            blocked += 1
+            logging.info("榜单：整页表第%d名的曲名与这一行差太多（%s / %s），不按名次覆盖",
+                         int(rank), source.get("曲名"), row.get("曲名"))
+            continue
         changed = False
         clash = False
         for name in fields:
             value = str(source.get(name) or "").strip()
+            if name in WEIGHT_BOUNDS:
+                value = clean_weight(value, name)
             if not value:
                 continue
             old = str(row.get(name) or "").strip()
@@ -647,7 +766,10 @@ def merge_table(rows: Sequence[dict], table: Dict[str, dict]) -> Dict[str, int]:
     if over:
         logging.info("榜单：%d行的数字按整页排名表重写（其中%d行与卡片读数不同，已按表为准）",
                      over, conflict)
-    return {"over": over, "conflict": conflict}
+    if blocked:
+        logging.info("榜单：%d行的整页表曲名对不上，已跳过（不让表把数字盖到别的曲子上）",
+                     blocked)
+    return {"over": over, "conflict": conflict, "blocked": blocked}
 
 
 # ---------------------------------------------------------------- 收尾审计
@@ -730,13 +852,14 @@ def audit_rows(rows: List[dict], table: Optional[Dict[str, dict]] = None,
     2. **共用数字组**：同一组数字出现在多行 → 只保留与整页表一致的那行，其余清空点名；
     3. **名次**：`角标` 是 TOPIC / PICKUP 却仍没有名次；
     4. **等式无解**：数字齐全但任何合理权重的等式都成立不了；
-    5. **翻唱**：标题命中高置信词却没有标「翻唱」。
+    5. **翻唱**：标题命中高置信词却没有标「翻唱」；
+    6. **数字不齐**：四格数字有的读到、有的空着（常见于列串位，只报给人核对，不硬猜）。
 
     `main_limit` 目前只作为报告口径保留参数（create-tool 里用于「只收录前 N 名」的口径，
     纯后处理层不因为名次超过它而丢弃行）。
     """
     report: Dict[str, list] = {"monotonic": [], "shared": [], "rankless": [],
-                               "cover": [], "doubtful": []}
+                               "cover": [], "doubtful": [], "incomplete": []}
 
     def add_note(row: dict, text: str) -> None:
         note = str(row.get("备注") or "").strip()
@@ -781,6 +904,19 @@ def audit_rows(rows: List[dict], table: Optional[Dict[str, dict]] = None,
             % str(owner.get("曲名") or owner.get("本周") or ""))
     cleared = dedupe_numbers(rows, table)
 
+    # 2b. 数字不齐（有的格空着）：常见于只读到一个数、另一格被邻行吃掉（#65 主榜 1 名
+    #     得点空、再生=54241 这种列串位），只能进报告让人核对，不能硬猜。
+    for row in rows or []:
+        if _is_sequence(row):
+            continue
+        numbers = _numbers_of(row)
+        filled = [value for value in numbers if value]
+        if filled and len(filled) < len(numbers):
+            report["incomplete"].append("第%s名「%s」数字不齐（%s）" % (
+                str(row.get("本周") or "?"), str(row.get("曲名") or ""),
+                "、".join("%s=%s" % (name, value or "空") for name, value in
+                         zip(("得点", "再生", "评论", "收藏"), numbers))))
+
     # 3. TOPIC / PICKUP 缺名次
     for row in rows or []:
         if _is_sequence(row) or _is_extra(row):
@@ -815,21 +951,22 @@ def audit_rows(rows: List[dict], table: Optional[Dict[str, dict]] = None,
             add_note(row, "标题里写着翻唱字样但没标「翻唱」，请核对")
 
     if report["monotonic"] or report["shared"] or report["rankless"] \
-            or report["doubtful"] or report["cover"]:
+            or report["doubtful"] or report["cover"] or report["incomplete"]:
         logging.warning("榜单审计：得点顺序异常%d处、共用数字%d组、缺名次%d行、"
-                        "等式无解%d行、疑似翻唱漏标%d行（清空重复数字%d行）",
+                        "等式无解%d行、疑似翻唱漏标%d行、数字不齐%d行（清空重复数字%d行）",
                         len(report["monotonic"]), len(report["shared"]),
                         len(report["rankless"]), len(report["doubtful"]),
-                        len(report["cover"]), cleared)
+                        len(report["cover"]), len(report["incomplete"]), cleared)
     else:
-        logging.info("榜单审计：得点顺序、数字组、名次、等式、翻唱五类检查全部通过")
+        logging.info("榜单审计：得点顺序、数字组、名次、等式、翻唱、数字完整性六类检查全部通过")
     report["cleared"] = cleared
     return report
 
 
 __all__ = [
     "NUMBER_FIELDS", "SECTION_EXTRA", "WEIGHT_BOUNDS", "apply_weights", "audit_rows",
-    "cards_by_rank", "dedupe_numbers", "derive_weights", "drop_monotonic_violations",
-    "expected_score", "fill_from_table", "merge_table", "repair_numbers", "repair_row",
-    "sanitize_table", "solve_weight", "table_matches_card", "verify_row",
+    "cards_by_rank", "clean_weight", "dedupe_numbers", "derive_weights",
+    "drop_monotonic_violations", "expected_score", "fill_from_table", "merge_table",
+    "repair_numbers", "repair_row", "sanitize_table", "solve_weight",
+    "table_matches_card", "verify_row",
 ]

@@ -1,14 +1,20 @@
 # -*- coding: utf-8 -*-
 """`bots/utau_chart` 的单元测试（stdlib unittest，全部离线、不联网、不读 create-tool 路径）。
 
-用例取自 create-tool 2026-12-03 的《周刊UTAU排行榜64》修复：
+用例取自 create-tool 2026-12-03 的《周刊UTAU排行榜64 / 65》修复：
 
-* `clean_song_title()` 的 #64 七种句式、幂等（`LEVEL5-Judgelight-` / `Double-Action SWORD-FORM`）；
+* `clean_song_title()` 的 #64 七种句式、#65 的尾部版式词（`PV` / `MMD版 short PV` /
+  `full.ver` / `feat.` / `…アレンジVer` / `歌わせてみた`）与组合括号、幂等；
+* `looks_like_cover()` 的 #65 优先级（`セルフカバー` → 不是；原曲标记压过版式词）；
+* `clean_weight()`：`×0.94` → `0.94`、越界 → 空、一位小数 → 两位；
+* `filter_vocalists()`：只留 n 站有证据的歌姬，全不命中保留原值；
 * `solve_weight()` / `apply_weights()` / `verify_row()`：印刷权重被示例 `0.94` 污染时纠正为
   0.97，印刷值在反解区间内时保留；`追忆` / `忧郁` 两行验证区间 ±0.006 含真值；
 * `sanitize_table()`：列串位丢弃、共用数字组按卡片读数裁决、单调违反按卡片裁决；
-* `audit_rows()`：共用数字组清多余行、TOPIC 缺名次、翻唱漏标、オリジナル 不误标；
-* `postprocess()`：深拷贝、曲名变更记录、报告字段；
+* `audit_rows()`：共用数字组清多余行、TOPIC 缺名次、翻唱漏标、オリジナル 不误标、
+  #65 的「数字不齐」进 incomplete 报告；
+* `postprocess()`：深拷贝、曲名变更记录、报告字段（weights_fixed / titles_untranslated）、
+  权重输出两位小数；
 * CLI 端到端：写一份 create-tool 形态的 cache（3 行），跑
   `python -m bots.utau_chart --input ... --out ... --report ...`。
 """
@@ -115,11 +121,72 @@ class CleanSongTitleTest(unittest.TestCase):
         self.assertEqual("ロミオとシンデレラ",
                          tx.clean_song_title("夢音リアト(ボウネリアト) - ロミオとシンデレラ 「カバー曲」"))
 
+    def test_titles_from_chart_65(self):
+        """#65 用户点名的七种曲名真值（尾部版式词 / 组合括号 / feat. / アレンジVer）。"""
+        cases = [
+            # `AでX`：`穂歌ソラ → 穂歌Sora` 由内置 EXTRA_VOCALIST_ALIASES 兜底
+            ("【UTAU】穂歌ソラでGO MY WAY!!【MikuMikuDance】", "GO MY WAY!!"),
+            ("穂歌ソラでGO MY WAY!!", "GO MY WAY!!"),
+            # `feat. 歌手` 是版式附注，不是曲名的一部分
+            ("Bad Apple!! feat. nomico", "Bad Apple!!"),
+            # `（UTAU／歌姬／オリジナル）` 组合括号整段剥
+            ("携帯写真（UTAU／卯想月レノ／オリジナル）", "携帯写真"),
+            # `full.ver『…』` 尾巴
+            ("Magnet full.ver『光音アリスx光音ツヒ 』", "Magnet"),
+            # `MMD版 short PV` 尾巴
+            ("duet～カサネテ～ MMD版 short PV", "duet～カサネテ～"),
+            # `PV` 尾巴剥掉后，下一轮 `オリジナル曲「Alive」` 才切得出曲名
+            ("重音テト×初音ミク　オリジナル曲「Alive」PV", "Alive"),
+            # `…アレンジVer`
+            ("鳥の詩 じゃがりこＰアレンジVer", "鳥の詩"),
+            # `歌わせてみた` / `歌ってみた` 尾巴（要求曲名与版式词之间有空格）
+            ("【ＵＴＡＵ新音源配布】カンタレラ　歌わせてみた【京音ロン】", "カンタレラ"),
+            ("炉心融解 歌ってみた", "炉心融解"),
+            # 结尾是「歌わせてみた」但整句就是曲名（中间没有空格）→ 不能切（#65 真实行）
+            ("【VOICEROID】月読アイと月読ショウタに歌を歌わせてみた【UTAU】",
+             "月読アイと月読ショウタに歌を歌わせてみた"),
+        ]
+        for raw, want in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(want, tx.clean_song_title(raw))
+
+    def test_chart_65_layout_words_are_idempotent(self):
+        """新加的尾部版式词 / 组合括号也要保持 `c(c(x)) == c(x)`（#65）。"""
+        titles = [
+            "【UTAU】穂歌ソラでGO MY WAY!!【MikuMikuDance】",
+            "Bad Apple!! feat. nomico",
+            "携帯写真（UTAU／卯想月レノ／オリジナル）",
+            "Magnet full.ver『光音アリスx光音ツヒ 』",
+            "duet～カサネテ～ MMD版 short PV",
+            "重音テト×初音ミク　オリジナル曲「Alive」PV",
+            "鳥の詩 じゃがりこＰアレンジVer",
+            "【ＵＴＡＵ新音源配布】カンタレラ　歌わせてみた【京音ロン】",
+            "少年期（ドラえもんのやつ）",
+        ]
+        for title in titles:
+            with self.subTest(title=title):
+                once = tx.clean_song_title(title)
+                self.assertTrue(once, title)
+                self.assertEqual(once, tx.clean_song_title(once), title)
+
+    def test_combined_bracket_needs_a_slash_and_a_layout_word(self):
+        """`（UTAU／歌姬／オリジナル）` 才整段剥；普通括注不能动（#65）。"""
+        self.assertEqual("少年期（ドラえもんのやつ）",
+                         tx.clean_song_title("少年期（ドラえもんのやつ）"))
+        # 有 `/` 但既没有版式词、也没有已知歌姬 → 不动
+        self.assertEqual("曲名（あ／い）", tx.clean_song_title("曲名（あ／い）"))
+        # 有已知歌姬名（`set_vocalists()` 喂过表）+ `/` → 是版式说明，剥掉
+        tx.set_vocalists({"初音ミク": "初音未来", "巡音ルカ": "巡音流歌"})
+        try:
+            self.assertEqual("曲名", tx.clean_song_title("曲名（初音ミク／巡音ルカ）"))
+        finally:
+            tx.set_vocalists({})
+
     def test_vocalist_table_is_optional(self):
-        """歌姬表默认空：`AでX` 认不出歌姬就不切；`set_vocalists()` 之后才切。
+        """歌姬表默认只含内置别名：`AでX` 认不出歌姬就不切；`set_vocalists()` 之后才切。
 
         create-tool 从名字表读歌姬，纯后处理层不 import 那些模块 —— 这是行为差异，
-        也是 `set_vocalists()` 的用途。
+        也是 `set_vocalists()` 的用途。`重音テト` 不在内置别名表里，所以这里能验证差异。
         """
         tx.set_vocalists({})                       # 先确保是空表
         try:
@@ -128,6 +195,107 @@ class CleanSongTitleTest(unittest.TestCase):
             self.assertEqual("炉心融解", tx.clean_song_title("重音テトで炉心融解"))
         finally:
             tx.set_vocalists({})
+
+
+class CoverJudgementTest(unittest.TestCase):
+    """`looks_like_cover()` 的 #65 优先级调整。"""
+
+    def test_self_cover_is_not_a_cover(self):
+        """`【セルフカバー】` = 作者自己的歌，站上不标翻唱（#65 的 Pillow Talk）。"""
+        self.assertFalse(tx.looks_like_cover(
+            {"title": "【穂歌ソラ＋巡音ルカ】 Pillow Talk 【セルフカバー】",
+             "tags": ["セルフカバー", "UTAU名カバー曲リンク"]}))
+        self.assertFalse(tx.looks_like_cover({"title": "Pillow Talk self cover"}))
+
+    def test_original_marker_beats_layout_words_and_weak_hints(self):
+        """原曲标记压过 MMD / 简介弱线索；明确翻唱词又压过原曲标记（#65）。"""
+        self.assertFalse(tx.looks_like_cover(
+            {"title": "Pillow Talk", "tags": ["UTAU", "オリジナル曲"],
+             "description": "既存曲をアレンジしました。本家様よりお借りしました"}))
+        self.assertTrue(tx.looks_like_cover(
+            {"title": "【オリジナル曲】歌ってみた", "tags": ["UTAU"]}))
+        self.assertTrue(tx.looks_like_cover({"title": "【MMD】重音テトで炉心融解を踊ってみた"}))
+        self.assertTrue(tx.looks_like_cover({"title": "炉心融解を歌ってみた"}))
+
+    def test_cover_from_titles_uses_raw_title_marks(self):
+        """取不到元数据的删稿行：`raw_title` 里的 MMD / 歌ってみた 可判翻唱（#65）。"""
+        self.assertTrue(tx._cover_from_titles({"raw_title": "【MMD】重音テトで炉心融解"}))
+        self.assertTrue(tx._cover_from_titles(
+            {"raw_title": "【UTAU】穂歌ソラでGO MY WAY!!【MikuMikuDance】"}))
+        self.assertFalse(tx._cover_from_titles(
+            {"raw_title": "【重音テト】世界の終わり【オリジナル曲】"}))
+
+
+class CleanWeightTest(unittest.TestCase):
+    """`clean_weight()`：#65 抄脏的权重（`×0.94` / 越界值 / 一位小数）。"""
+
+    def test_times_prefix_is_stripped(self):
+        self.assertEqual("0.94", nb.clean_weight("×0.94"))
+        self.assertEqual("0.94", nb.clean_weight("✕0.94"))
+        self.assertEqual("20.00", nb.clean_weight("×20", "收藏权重"))
+
+    def test_out_of_range_or_garbage_becomes_empty(self):
+        # #65 的 twinkle=12.92、凸待ち相談室=6.31：不是合理权重，宁可留空让公式重算
+        self.assertEqual("", nb.clean_weight("12.92"))
+        self.assertEqual("", nb.clean_weight("6.31"))
+        self.assertEqual("", nb.clean_weight("abc"))
+        self.assertEqual("", nb.clean_weight(None))
+
+    def test_two_decimal_format(self):
+        self.assertEqual("0.90", nb.clean_weight("0.9"))
+        self.assertEqual("0.94", nb.clean_weight("0.94"))
+
+    def test_row_weights_are_cleaned_and_out_of_range_dropped(self):
+        item = {"评论权重": "×0.94", "收藏权重": "×20", "再生权重": "×1.0",
+                "点赞权重": "999"}
+        nb._clean_row_weights(item)
+        self.assertEqual("0.94", item["评论权重"])
+        self.assertEqual("20.00", item["收藏权重"])
+        self.assertEqual("1.00", item["再生权重"])
+        self.assertNotIn("点赞权重", item)
+
+
+class VocalistFilterTest(unittest.TestCase):
+    """`filter_vocalists()`：只留 n 站有证据的歌姬，全不命中保留原值（#65）。"""
+
+    def setUp(self):
+        tx.set_vocalists({"重音テト": "重音Teto", "和音マコ": "和音Mako"})
+
+    def tearDown(self):
+        tx.set_vocalists({})
+
+    def test_raw_title_is_strong_evidence(self):
+        """`raw_title` 里写着 `重音テト` → 保留；没写的 和音Mako 丢掉。"""
+        self.assertEqual("重音Teto",
+                         tx.filter_vocalists("和音Mako、重音Teto",
+                                             title="重音テトで炉心融解"))
+
+    def test_everything_missed_returns_the_original(self):
+        """一个都命不中时原样返回 —— 不能因为 n 站 tag 没打全就把整格清空。"""
+        info = {"title": "【UTAU】Pane dhiria【重音テト】", "tags": ["UTAU", "重音テト"]}
+        self.assertEqual("未知A、未知B", tx.filter_vocalists("未知A、未知B", info))
+
+    def test_no_evidence_at_all_keeps_the_text(self):
+        self.assertEqual("重音テト、初音ミク", tx.filter_vocalists("重音テト、初音ミク"))
+        self.assertEqual("", tx.filter_vocalists(""))
+
+
+class UntranslatedTitleTest(unittest.TestCase):
+    """`_looks_untranslated()`：清洗后仍是「视频标题」的行进报告（#65）。"""
+
+    def test_video_title_noise_is_flagged(self):
+        for title in ("Bad Apple!! feat. nomico", "Magnet full.ver",
+                      "duet～カサネテ～ MMD版 short PV",
+                      "携帯写真（UTAU／卯想月レノ／オリジナル）",
+                      "【UTAU】穂歌ソラでGO MY WAY!!【MikuMikuDance】"):
+            with self.subTest(title=title):
+                self.assertTrue(tx._looks_untranslated(title), title)
+
+    def test_clean_titles_are_not_flagged(self):
+        for title in ("Alive", "Pane dhiria", "GO MY WAY!!", "深層",
+                      "ボーカロイドたちの日常２４『道化師の面接』"):
+            with self.subTest(title=title):
+                self.assertFalse(tx._looks_untranslated(title), title)
 
 
 class WeightSolveTest(unittest.TestCase):
@@ -240,6 +408,30 @@ class TableSanitizeTest(unittest.TestCase):
         table["2"].pop("评论权重")
         self.assertEqual({"1", "2"}, set(nb.sanitize_table(table, "2008")))
 
+    def test_merge_table_skips_a_row_with_a_different_title(self):
+        """#65：整页表名次读串时，曲名对不上的行不能按名次覆盖数字。"""
+        item = {"本周": "6", "曲名": "Pane dhiria"}
+        table = {"6": {"曲名": "重音テト", "得点": "1771", "再生": "1144",
+                       "评论": "50", "收藏": "29", "评论权重": "0.95"}}
+        result = nb.merge_table([item], table)
+        self.assertNotIn("得点", item)
+        self.assertEqual(1, result["blocked"])
+
+    def test_merge_table_overrides_when_titles_match_and_cleans_weights(self):
+        item = {"本周": "9", "曲名": "ラビリンス"}
+        table = {"9": {"曲名": "ラビリンス", "得点": "2199", "再生": "1360",
+                       "评论": "41", "收藏": "40", "评论权重": "×0.97"}}
+        nb.merge_table([item], table)
+        self.assertEqual("2199", item["得点"])
+        self.assertEqual("0.97", item["评论权重"])        # `×` 前缀被洗掉
+
+    def test_fill_from_table_skips_a_different_title(self):
+        item = {"本周": "9", "曲名": "Labyrinth"}
+        table = {"9": {"曲名": "UTAU事件簿", "得点": "1646", "再生": "779",
+                       "评论": "8", "收藏": "43"}}
+        self.assertEqual(0, nb.fill_from_table([item], table, "2008"))
+        self.assertNotIn("得点", item)
+
 
 class AuditTest(unittest.TestCase):
     """收尾审计 `audit_rows()`（#64 的 F 类修复）。"""
@@ -280,6 +472,19 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(1, len(report["monotonic"]))
         self.assertIn("名次越大得点应越小", report["monotonic"][0])
 
+    def test_incomplete_numbers_are_reported(self):
+        """#65：四格数字有的读到、有的空着 → 进 incomplete 报告（只提示，不硬猜）。"""
+        partial = {"本周": "1", "曲名": "差し替え", "得点": "1000",
+                   "再生": "", "评论": "", "收藏": ""}
+        complete = row("2", "完整", 910, 800, 10, 5)
+        report = nb.audit_rows([partial, complete], {}, "2008")
+        self.assertEqual(1, len(report["incomplete"]))
+        self.assertIn("数字不齐", report["incomplete"][0])
+        self.assertIn("得点=1000", report["incomplete"][0])
+        self.assertIn("再生=空", report["incomplete"][0])
+        # 数字齐全的行不进 incomplete
+        self.assertEqual([], [text for text in report["incomplete"] if "完整" in text])
+
 
 class PipelineTest(unittest.TestCase):
     """`postprocess()`：顺序、深拷贝、报告字段。"""
@@ -309,6 +514,32 @@ class PipelineTest(unittest.TestCase):
         fixed, report = pl.postprocess(rows, table, rule="2008")
         self.assertEqual("0.97", fixed[0]["评论权重"])
         self.assertEqual([], report["doubtful"])
+
+    def test_postprocess_cleans_weights_to_two_decimals(self):
+        """#65：`×0.93` 先洗成两位小数，印刷值在区间内 → 原样保留 `0.93`。"""
+        raw = row("16", "ieee", 1254, 502, 35, 36, weight="×0.93")
+        fixed, report = pl.postprocess([raw], None, rule="2008")
+        self.assertEqual("0.93", fixed[0]["评论权重"])
+        self.assertRegex(fixed[0]["评论权重"], r"^\d+\.\d{2}$")
+        self.assertEqual([], report["weights_fixed"])
+        self.assertEqual([], report["titles_untranslated"])
+        self.assertIn("incomplete", report["audit"])
+        self.assertEqual([], report["audit"]["incomplete"])
+
+    def test_postprocess_reports_corrected_weights(self):
+        """#65：印刷 `×1.00` 落在反解区间外、但行仍可解释 → apply_weights 纠正并进报告。"""
+        raw = row("2", "重み", 1002, 500, 100, 20, weight="×1.00")
+        fixed, report = pl.postprocess([raw], None, rule="2008")
+        self.assertEqual("1.02", fixed[0]["评论权重"])
+        self.assertRegex(fixed[0]["评论权重"], r"^\d+\.\d{2}$")
+        self.assertEqual(1, len(report["weights_fixed"]))
+        self.assertIn("重み", report["weights_fixed"][0])
+        self.assertIn("评论权重", report["weights_fixed"][0])
+
+    def test_postprocess_reports_untranslated_titles(self):
+        """清洗不掉、仍然像视频标题的曲名进 `titles_untranslated`（#65 复盘用）。"""
+        fixed, report = pl.postprocess([{"本周": "1", "曲名": "【MMD】"}], None, rule="2008")
+        self.assertEqual(["【MMD】"], report["titles_untranslated"])
 
 
 class CliTest(unittest.TestCase):

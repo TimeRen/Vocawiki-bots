@@ -1376,3 +1376,112 @@ sed -i 's/\r$//' deploy/toolforge/*.sh
 
 venv 没建好或没被复用。job 里用的是 `$HOME/pyvenv/bin/python`，
 重跑第 4 步的 `bootstrap-venv` 即可。
+
+## UTAU 榜单后处理（bots/utau_chart）
+
+`bots/utau_chart/` 是本机工具 `Vocawiki-create-tool` 识别链路里**纯后处理那一段**的移植：
+把 create-tool 已经产出的 chart cache（`{"rows": [...]}`，行是英文键、权重在
+`other.评论权重` 里）过一遍
+
+1. **曲名清洗** `clean_song_title()`：固定点、幂等；`【…】` / 整句引号 / `～カバー～` /
+   `A配布／B（カバー）`、`A：オリジナル曲：B`、`A「B」`、`Aが「B」歌ってもらった`、
+   `B『C』`、`A(…) - B` 等 #64 点名的句式都取到曲名；`LEVEL5-Judgelight-` /
+   `Double-Action SWORD-FORM` 这种连字符两侧没空格的曲名不会被切坏；
+2. **数字 / 权重求解**：`得点 = 再生 + 评论×评论权重 + 收藏×收藏权重`，由得点反解评论权重
+   的可行区间（±1 分覆盖截断与四舍五入）；印刷值在区间内保留，落在区间外（例如模型照抄
+   提示词示例 `0.94` 的 #64 事故）按公式纠正；**正确的行不会因为权重印错被清空**；
+3. **整页表结构校验**：列串位（得点空、再生有值）、名次撞号、共用同一组数字、得点随名次
+   递减 —— 按卡片读数裁决；
+4. **收尾审计**：单调性 / 共用数字组 / TOPIC·PICKUP 缺名次 / 等式无解 / 翻唱漏标
+   （标题里写着「歌ってみた」却没标「翻唱」），问题写进每行的「备注」并汇总进报告。
+
+它**只读写文件，不写维基、不联网**；输出的是修正后的行，后续还是走本机 create-tool 的
+人工核对 / 生成条目。
+
+### 命令行长什么样
+
+```bash
+# 单份 cache：修正后的行写到 fixed.json，报告写到 report.json
+python -m bots.utau_chart \
+  --input  utau-64.json \
+  --out    utau-64.fixed.json \
+  --report utau-64.report.json
+
+# 有整页排名表时一起给（表行用中文内部键；{名次: {...}} 或 {"table": {...}}）
+python -m bots.utau_chart --input utau-64.json --table table-64.json \
+  --out utau-64.fixed.json --report utau-64.report.json
+
+# 只看报告摘要，不写文件
+python -m bots.utau_chart --input utau-64.json --dry-run
+```
+
+`--rule` 默认 `2008`（#64 这一期用 2008 规则；2023 规则的行会给 `得点 = 再生 +
+评论×评论权重 + (收藏+点赞)×收藏权重` 的式子）。`--input` 也接受裸行数组与已经清洗过的
+中文键行（即 `--out` 的产物，可以反复回灌）；`--table` 的表行一律用中文内部键
+（`曲名/得点/再生/评论/收藏/评论权重`，英文键也认）。
+
+报告字段：`rule`、`rows`、`numbered`（有数字的行数）、`consistent`（数字自洽的行数）、
+`doubtful`（`[{"title", "why"}]`，数字明确对不上的行）、`cleared`（审计时清掉的共用数字
+行数）、`title_changes`（`[{"before", "after"}]`）、`audit`（`monotonic` / `shared` /
+`rankless` / `cover` / `doubtful` / `cleared` 明细）。行里以 `_` 开头的内部键
+（`_表名次` 等）不会写进输出。
+
+与 create-tool 版本的差别只有歌姬名表：create-tool 从 `utils/name_converter.py` + 用户词典
+建表，这里默认空表（纯后处理不 import 那些模块）。空表时 `AでX`（A 是歌姬）不切、
+`[UTAU]歌手名 曲名` 走版式启发式；需要时在代码里调
+`bots.utau_chart.text.set_vocalists({"重音テト": "重音Teto", ...})`。
+
+### 在 Toolforge 上跑（一次性 job）
+
+脚本：`deploy/toolforge/run-utau-chart.sh`。输入/输出目录、计分规则都可以用环境变量覆盖：
+
+| 环境变量 | 默认值 | 作用 |
+| --- | --- | --- |
+| `UTAU_CHART_IN` | `$HOME/utau_chart/in` | 输入目录，处理里面的每个 `*.json` |
+| `UTAU_CHART_OUT` | `$HOME/utau_chart/out` | 输出目录：`<名>.fixed.json` / `<名>.report.json` |
+| `UTAU_CHART_RULE` | `2008` | 传给 CLI `--rule` |
+
+```bash
+# 1) 把本机的 cache 传到工具 home（become 之后在自己的机器上 scp，或先在工具账号里建目录）
+become vocawiki-contrib
+mkdir -p ~/utau_chart/in ~/utau_chart/out
+# 本机执行：scp utau-64.json <你的shell用户名>@dev.toolforge.org:/data/project/vocawiki-contrib/utau_chart/in/
+
+# 2) 一次性 job 跑完整目录（job 的工作目录是工具 home，命令里的路径必须带 Vocawiki-bots/）
+toolforge jobs run utau-chart --image python3.13 --wait \
+  --command "./Vocawiki-bots/deploy/toolforge/run-utau-chart.sh"
+cat ~/utau-chart.out
+```
+
+脚本会先用 `$HOME/pyvenv/bin/python`（不可执行时退 `python3`），cd 到仓库根后对每个
+`*.json` 调 `python -m bots.utau_chart`，最后打印「处理了 N 个文件」。它不读 wikitext、
+不登录维基，所以不需要 `user-password.py`，也不需要任何网络权限；纯后处理只用
+Python 标准库，老 venv 里没有新依赖也无所谓。跑完把 `~/utau_chart/out/*.fixed.json` 取回
+本机，回灌 create-tool 继续人工核对即可。
+
+> 注意：`run-utau-chart.sh` 是新文件，提交时记得带上可执行位
+> （`git update-index --chmod=+x deploy/toolforge/run-utau-chart.sh`），否则 job 会报
+> `Permission denied`。另外这个 job 不在 `jobs.yaml` 里 —— 它是一次性动作，不是定时任务。
+
+### 为什么还不能全自动生成榜单条目
+
+本模块只覆盖「识别结果出来之后」的修正，**video download / ffmpeg 抽帧 / 本地 OCR /
+AI key 这几块都还没有移植**（phase 2 才做），所以 Toolforge 上还不能从一期的 n 站链接
+自动跑到「生成条目」：
+
+* niconico 视频下载（HLS/AES、CDN 限流/风控）从 Toolforge 能否跑通尚未实测；
+* 抽帧要 `ffmpeg`，OCR 要 `rapidocr` / `onnxruntime` 之类的模型与几十 MB 权重；
+* 识别要用 AI key（付费凭据，不能进公开仓库，得由工具主人自己配置）。
+
+所以 Toolforge 这一侧的定位是：**人把本机识别好的 cache 传上来，云端做确定性修正与体检**。
+这部分能立刻用起来，也是以后整条链路搬上云的第一块积木。
+
+### 本地跑测试
+
+```bash
+python -m unittest discover -s tests -p "test_utau_chart.py" -v
+```
+
+测试全部离线（fixture 写在测试文件里，不依赖 create-tool 路径），覆盖 #64 的曲名幂等与
+七条句式、向こう 0.94→0.97、ieee 0.93 保留、追忆/忧郁的取整区间、列串位 / 共用数字组 /
+单调性、审计与 CLI 端到端。

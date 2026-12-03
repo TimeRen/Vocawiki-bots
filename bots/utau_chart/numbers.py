@@ -232,6 +232,17 @@ def solve_weight(row: dict, rule: str = "") -> dict:
         result["source"] = "printed"
         return result
     bound_low, bound_high = WEIGHT_BOUNDS["评论权重"]
+    if high < bound_low or low > bound_high:
+        # 用户 2026-12-03（#65 的 Toolforge 验证）：反解区间整个落在合理范围外，说明这一行
+        # 数字本身有问题，不能把端点（10.1 / 12.9）当权重写上去；印刷值在范围内就留着。
+        if printed is not None and bound_low <= printed <= bound_high:
+            result["weight"] = _round(printed)
+            result["source"] = "printed"
+        else:
+            result["weight"] = ""
+            result["source"] = "none"
+            result["note"] = "得点与公式无解，评论权重留空待核对"
+        return result
     value = _solved_weight(low, high, bound_low, bound_high)
     result["weight"] = _round(value)
     result["source"] = "solved"

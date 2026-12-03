@@ -315,6 +315,15 @@ class WeightSolveTest(unittest.TestCase):
         self.assertIn("评论权重", item["备注"])
         self.assertIs(True, nb.verify_row(item, "2008")[0])
 
+    def test_unsolvable_row_does_not_get_an_out_of_range_weight(self):
+        """区间整个在 0.3～1.2 之外时不能把端点（10.1）写成权重（Toolforge 验证发现的）。"""
+        item = row("16", "Magnet", 1002, 500, 10, 20, weight="12.92")
+        solved = nb.solve_weight(item, "2008")
+        self.assertEqual("", solved["weight"])
+        self.assertEqual("none", solved["source"])
+        nb.apply_weights([item], "2008")
+        self.assertNotIn("评论权重", item)
+
     def test_printed_weight_inside_the_interval_is_kept(self):
         """ieee（#64 第 16 名）印刷 0.93 落在反解区间里，原样保留。"""
         item = row("16", "ieee", 1254, 502, 35, 36, weight="0.93")

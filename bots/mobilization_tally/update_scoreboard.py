@@ -507,20 +507,26 @@ def _drop_empty_category(lines: List[str], user: str) -> None:
 
 
 def rescore_lines(lines: List[str], want, recorded=None):
-    """按当前规则重算 `RESCORE_CATEGORIES` 里已有的行，返回 `(改动行数, 新记录)`。
+    """按当前规则重算 `RESCORE_CATEGORIES` 里**机器人自己写的**行。
 
     `want(类别, 页面, 记录) -> (分数, revid) | None` 由调用方给（可能联网）。
     `recorded` 是 `{类别: {页面: {"points": 分数, "revid": …}}}`，记录**机器人上一轮
     写进去的分数**：
 
-    * 页面上那一行的值等于记录值 → 没人动过，可以按新规则改写；
-    * 记录值和页面上的值不同 → 评委手改过，**不动**（也不再写记录，以后一直不动）；
-    * 还没有记录（早期版本写的行）→ 当作机器人写的，重算一遍。
+    * 记录值和页面上的值一致 → 这一行还是机器人写的、没人碰过 → 按当前规则重算，
+      需要就改写；
+    * 记录值和页面上的值不同 → 评委手改过 → **不动**；
+    * 还没有记录 → 来路不明（多半是评委手工加/改的）→ **也不动**，
+      只在日志里报个数，提示「要重算就删掉那一行」。
 
-    规则不变时重算出来的值与现值相同，所以每轮跑一遍不会产生编辑。
+    规则不变时重算出来的值与现值相同，所以每轮跑一遍不会产生编辑；规则变了也只影响
+    机器人自己写的那部分，评委的分值永远优先（2026-12-06 用户要求）。
+
+    返回 `(改动行数, 新记录, 没有记录的行数)`。
     """
     recorded = {name: dict(items) for name, items in (recorded or {}).items()}
     changes = 0
+    unrecorded = 0
     for user in _usernames(lines):
         found = _find_section(lines, USERNAME_SECTION_LEVEL, username=user)
         if found is None:
@@ -539,7 +545,10 @@ def rescore_lines(lines: List[str], want, recorded=None):
                 continue
             current = _line_score(lines[index])
             record = recorded.get(category, {}).get(title)
-            if record is not None and abs(record.get("points", 0.0) - current) > 1e-9:
+            if record is None:
+                unrecorded += 1
+                continue
+            if abs(record.get("points", 0.0) - current) > 1e-9:
                 continue                        # 评委改过这一行，别碰
             result = want(category, title, record)
             if result is None:
@@ -549,7 +558,7 @@ def rescore_lines(lines: List[str], want, recorded=None):
             if abs(points - current) > 1e-9:
                 lines[index] = _set_line_score(lines[index], points)
                 changes += 1
-    return changes, recorded
+    return changes, recorded, unrecorded
 
 
 def normalise_score_lines(lines: List[str],
@@ -730,9 +739,9 @@ def category_titles(text: str, category: str) -> List[str]:
 
 
 def rescore_scoreboard(text: str, want, recorded=None):
-    """`rescore_lines` 的整页版本，返回 `(新文本, 改动行数, 新记录)`。"""
+    """`rescore_lines` 的整页版本，返回 `(新文本, 改动行数, 新记录, 没有记录的行数)`。"""
     lines = (text or "").split("\n")
-    changes, recorded = rescore_lines(lines, want, recorded)
+    changes, recorded, unrecorded = rescore_lines(lines, want, recorded)
     if not changes:
-        return text, 0, recorded
-    return tighten_layout("\n".join(lines)), changes, recorded
+        return text, 0, recorded, unrecorded
+    return tighten_layout("\n".join(lines)), changes, recorded, unrecorded

@@ -428,10 +428,13 @@ def run_once(site, target: str = TARGET_DEFAULT, write: bool = False,
         added += added_more
     recorded = state.get(RESCORED_KEY) or {}
     if isinstance(recorded, dict):
-        scoreboard_text, rescored, recorded = rescore_scoreboard(
+        scoreboard_text, rescored, recorded, unrecorded = rescore_scoreboard(
             scoreboard_text, rescore_want(site), recorded)
         if rescored:
-            pywikibot.output(f"按当前规则重算 {rescored} 行（评委手改过的行不动）")
+            pywikibot.output(f"按当前规则重算 {rescored} 行（只动机器人自己写的行）")
+        if unrecorded:
+            pywikibot.output(f"{unrecorded} 行没有机器人写入记录（多半是评委写的），未重算；"
+                             "要让它按规则重算就删掉那一行")
         state[RESCORED_KEY] = recorded
     ranking_text = rebuild_ranking(ranking_text, scoreboard_text)
     scores = collect_scores(scoreboard_text)

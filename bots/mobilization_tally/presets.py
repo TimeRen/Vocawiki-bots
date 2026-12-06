@@ -58,9 +58,11 @@ RANKING_SPECIAL_POINTS = 20
 RANKING_DEFAULT_POINTS = 10
 # 先看页面变体（年刊 / 特刊 / 半年榜），再看系列前缀。顺序不能换：
 # `Bili Board术力口2026上半年度榜单top50` 里也有「年度」，得先被半年榜拦住。
+# 年刊只认「年刊 / 年榜 / 年度」这些**明确的字眼**，不再按「结尾是 …2026年」猜：
+# `NICONICO VOCALOID SONGS TOP20/2026年` 那种年度页和它的期数一样只有一个榜（10 分）。
 RANKING_SPECIAL_RE = re.compile(r"特刊")
 RANKING_HALF_YEAR_RE = re.compile(r"半年度|上半期|下半期")
-RANKING_ANNUAL_RE = re.compile(r"年刊|年榜|(?<!半)年度|\d{4}年$")
+RANKING_ANNUAL_RE = re.compile(r"年刊|年榜|(?<!半)年度")
 RANKING_SERIES_POINTS = {
     # 20 分：两个榜单及以上（U 刊）
     "周刊VOCAL Character & UTAU排行榜": 20,
@@ -279,10 +281,13 @@ def translation_points(translated_bytes: int) -> float:
 def ranking_points(title: str) -> float:
     """榜单条目的分值（规则 `/计分规则` §榜单，见 `RANKING_SERIES_POINTS` 上方注释）。
 
-    先看页面变体：特刊 20 分、年刊 / 年榜 / 年度 / 「…2026年」30 分、
-    半年榜（上半期 / 下半期 / 半年度）10 分；再按系列前缀查表（长前缀优先，
-    所以 `周刊VOCAL Character & UTAU排行榜930·872` 不会被更短的键吃掉）；
-    表里没有的系列按 10 分算，并在日志里提醒补表。
+    先看页面变体：特刊 20 分（主持人复核后可改，改过的行机器人不覆盖）、
+    年刊 / 年榜 / 年度 30 分、半年榜（上半期 / 下半期 / 半年度）10 分；
+    再按系列前缀查表（长前缀优先，所以 `周刊VOCAL Character & UTAU排行榜930·872`
+    不会被更短的键吃掉）；表里没有的系列按 10 分算，并在日志里提醒补表。
+
+    注意：`NICONICO VOCALOID SONGS TOP20/2026年` 这种年度页**不**按年刊算——它和
+    同系列的期数一样只有一个榜，落回系列就是 10 分（2026-12-06 用户反馈）。
     """
     name = title or ""
     if RANKING_SPECIAL_RE.search(name):

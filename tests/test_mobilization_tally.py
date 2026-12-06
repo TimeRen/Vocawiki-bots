@@ -86,8 +86,10 @@ class ScoreMathTest(TestCase):
         self.assertEqual(20, pr.ranking_points("周刊UTAU排行榜340"))
         self.assertEqual(15, pr.ranking_points("周刊虚拟歌手外语排行榜112"))
         self.assertEqual(10, pr.ranking_points("NICONICO VOCALOID SONGS TOP20/第196期"))
-        self.assertEqual(30, pr.ranking_points("NICONICO VOCALOID SONGS TOP20/2026年"))
-        self.assertEqual(20, pr.ranking_points("虚拟歌手外语排行榜特刊25"))
+        self.assertEqual(10, pr.ranking_points("NICONICO VOCALOID SONGS TOP20/2026年"),
+                         "年度页只有一个榜，按系列算 10 分（2026-12-06 反馈）")
+        self.assertEqual(20, pr.ranking_points("虚拟歌手外语排行榜特刊25"),
+                         "特刊默认 20，主持人复核后可以改小，机器人不覆盖")
 
     def test_template_counts_ten_links_per_point(self):
         self.assertIsNone(pr.template_points(0))
@@ -191,9 +193,15 @@ class RankingPointsTableTest(TestCase):
     def test_annual_issues_score_30(self):
         for title in ("年刊虚拟歌手外语排行榜2025",
                       "Biliboard2024术力口年榜TOP50",
-                      "Bili Board术力口2025年度榜单top100",
-                      "NICONICO VOCALOID SONGS TOP20/2026年"):
+                      "Bili Board术力口2025年度榜单top100"):
             self.assertEqual(30, pr.ranking_points(title), title)
+
+    def test_niconico_annual_pages_score_10(self):
+        """`…/2026年` 这种年度页只有一个榜，和它的期数一样按系列算（2026-12-06 反馈）。"""
+        for title in ("NICONICO VOCALOID SONGS TOP20/2026年",
+                      "NICONICO VOCALOID SONGS TOP20/2025年",
+                      "NICONICO VOCALOID SONGS TOP20/2023年"):
+            self.assertEqual(10, pr.ranking_points(title), title)
 
     def test_half_year_issues_score_10(self):
         for title in ("Bili Board术力口2026上半年度榜单top50",
@@ -428,18 +436,28 @@ class RelocateTranslationTest(TestCase):
 
 
 class RescoreTest(TestCase):
-    """按当前规则重算已有行；评委手改过的行不动。"""
+    """按当前规则重算**机器人自己写的**行；评委改过的、没记录的一律不动。"""
 
     SCOREBOARD = """== -{[[U:甲|甲]]}- ==
 === 创建榜单 ===
 #[[周刊虚拟歌手外语排行榜112]]（+20.00）
-#[[NICONICO VOCALOID SONGS TOP20/2026年]]（+20.00）
+#[[NICONICO VOCALOID SONGS TOP20/2026年]]（+30.00）
+#[[虚拟歌手外语排行榜特刊25]]（+10.00）
 
 == -{[[U:乙|乙]]}- ==
 === 创建P主/歌姬/引擎条目 ===
 #[[大漠波新]]（+117.12）
 #[[手改过的条目]]（+50.00）
 """
+
+    # 机器人上一轮写进去的值：前三行是它写的（与页面一致），后两行没有记录（评委写的）
+    RECORDED = {
+        pr.RANKING_SCORE_CATEGORY: {
+            "周刊虚拟歌手外语排行榜112": {"points": 20.0, "revid": None},
+            "NICONICO VOCALOID SONGS TOP20/2026年": {"points": 30.0, "revid": None},
+            "虚拟歌手外语排行榜特刊25": {"points": 20.0, "revid": None},
+        },
+    }
 
     @staticmethod
     def want(category, title, record):
@@ -449,32 +467,40 @@ class RescoreTest(TestCase):
             return (2.83, 12345) if title == "大漠波新" else (1.0, 999)
         return None
 
-    def test_stale_values_are_rewritten(self):
-        text, changes, _ = us.rescore_scoreboard(self.SCOREBOARD, self.want)
+    def test_bot_written_values_are_rewritten(self):
+        text, changes, _, _ = us.rescore_scoreboard(self.SCOREBOARD, self.want,
+                                                    self.RECORDED)
         self.assertIn("#[[周刊虚拟歌手外语排行榜112]]（+15.00）", text)
-        self.assertIn("#[[NICONICO VOCALOID SONGS TOP20/2026年]]（+30.00）", text)
-        self.assertIn("#[[大漠波新]]（+2.83）", text)
-        # 没有记录的行一律当作机器人早期写的（`手改过的条目` 也在其中），这是第一轮的行为
-        self.assertEqual(4, changes)
+        self.assertIn("#[[NICONICO VOCALOID SONGS TOP20/2026年]]（+10.00）", text)
+        self.assertEqual(2, changes)
 
     def test_judge_edit_is_left_alone(self):
-        recorded = {pr.ARTICLE_SCORE_CATEGORY: {"手改过的条目": {"points": 42.0, "revid": 1}}}
-        text, _, _ = us.rescore_scoreboard(self.SCOREBOARD, self.want, recorded)
+        """特刊 25：记录 20、页面上改成 10 → 评委改过，不动。"""
+        text, _, _, _ = us.rescore_scoreboard(self.SCOREBOARD, self.want, self.RECORDED)
+        self.assertIn("#[[虚拟歌手外语排行榜特刊25]]（+10.00）", text)
+
+    def test_lines_without_a_record_are_never_touched(self):
+        text, changes, _, unrecorded = us.rescore_scoreboard(self.SCOREBOARD, self.want,
+                                                             self.RECORDED)
+        self.assertIn("#[[大漠波新]]（+117.12）", text)
         self.assertIn("#[[手改过的条目]]（+50.00）", text)
+        self.assertEqual(2, unrecorded)
 
     def test_records_hold_the_written_values_and_revid(self):
-        _, _, recorded = us.rescore_scoreboard(self.SCOREBOARD, self.want)
-        self.assertEqual({"points": 2.83, "revid": 12345},
-                         recorded[pr.ARTICLE_SCORE_CATEGORY]["大漠波新"])
+        _, _, recorded, _ = us.rescore_scoreboard(self.SCOREBOARD, self.want, self.RECORDED)
+        self.assertEqual({"points": 10, "revid": None},
+                         recorded[pr.RANKING_SCORE_CATEGORY][
+                             "NICONICO VOCALOID SONGS TOP20/2026年"])
 
     def test_second_run_changes_nothing(self):
-        once, _, recorded = us.rescore_scoreboard(self.SCOREBOARD, self.want)
-        twice, changes, _ = us.rescore_scoreboard(once, self.want, recorded)
+        once, _, recorded, _ = us.rescore_scoreboard(self.SCOREBOARD, self.want,
+                                                     self.RECORDED)
+        twice, changes, _, _ = us.rescore_scoreboard(once, self.want, recorded)
         self.assertEqual(0, changes)
         self.assertEqual(once, twice)
 
     def test_other_categories_are_not_touched(self):
-        text, changes, _ = us.rescore_scoreboard(
+        text, changes, _, _ = us.rescore_scoreboard(
             "== -{[[U:甲|甲]]}- ==\n=== 创建歌曲 ===\n#[[某歌]]（+9.00）\n", self.want)
         self.assertEqual(0, changes)
         self.assertIn("#[[某歌]]（+9.00）", text)

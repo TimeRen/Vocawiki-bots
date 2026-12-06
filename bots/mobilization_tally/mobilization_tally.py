@@ -24,9 +24,19 @@ import pywikibot
 from pywikibot import Page
 from pywikibot.exceptions import EditConflictError
 
-from bots.mobilization_tally.presets import get_preset, is_imported_creation
-from bots.mobilization_tally.update_scoreboard import (add_score_lines, collect_scores,
-                                                       rebuild_ranking, score_targets)
+from bots.mobilization_tally.presets import (ARTICLE_SCORE_CATEGORY,
+                                             RANKING_SCORE_CATEGORY,
+                                             TRANSLATION_KEYWORDS,
+                                             TRANSLATION_SCORE_CATEGORY,
+                                             article_creation_points, get_preset,
+                                             is_imported_creation, ranking_points,
+                                             scored_line, translation_annotators,
+                                             translation_points, _translated_bytes)
+from bots.mobilization_tally.update_scoreboard import (add_score_lines, category_titles,
+                                                       collect_scores, drop_known_additions,
+                                                       existing_score_keys,
+                                                       rebuild_ranking, rescore_scoreboard,
+                                                       score_targets)
 from bots.mobilization_tally.utils import (CST, adjust, format_points, link_titles,
                                           set_site)
 
@@ -47,6 +57,9 @@ RANKING_SUMMARY = "更新排行榜"
 
 DEFAULT_EDIT_LIMIT = 500
 EVENT_START_KEY = "__EVENT_START"
+# 机器人上一轮写进计分板的分值：`{类别: {页面: {"points": 分数, "revid": …}}}`。
+# 用来区分「机器人自己写的值」和「评委手改过的值」——只有前者能被按规则重算。
+RESCORED_KEY = "__RESCORED"
 
 
 # ---------------------------------------------------------------- 小工具
@@ -110,6 +123,7 @@ def user_contributions(site, username: str, limit: int = DEFAULT_EDIT_LIMIT) -> 
         rows.append({
             "page": Page(site, item["title"]),
             "title": item["title"],
+            "user": username,
             "ns": item["ns"],
             "timestamp": parse_timestamp(item.get("timestamp")),
             "new": "new" in item,
@@ -184,6 +198,88 @@ def _query_redirects(site, titles: Sequence[str]) -> Dict[str, str]:
 
 def _as_datetime(value) -> Optional[datetime]:
     return parse_timestamp(value)
+
+
+def translation_credits(site, candidates: Sequence[str], users: Sequence[str]) -> Dict[str, dict]:
+    """`{页面: {"users": [署名者], "points": 分数}}`：页面信息栏里写明的译者。
+
+    只留**报名者**——署名写了站外的人（或没报名的用户）时谁也不记，免得把分数记到
+    参与者以外的人头上。译文有效字节为 0 的页面跳过。正文是批量取的
+    （`site.preloadpages`，每批 50 个），一轮多花一两个请求。
+
+    这一步解决两类问题：
+      * `PANI PANI`：页面写着 Kuukigyo 译的，他却从没编辑过这一页 → 由这里补分；
+      * `肠肝胆`：写着月隐夜色译的，Zhoumou 摘要里那句「翻译歌词」不该记给他 →
+        `vj_translate` 已经不再记给编辑者，错位的历史行由
+        `relocate_translation_lines` 搬走。
+    """
+    wanted = {name.strip() for name in users if name and name.strip()}
+    credits: Dict[str, dict] = {}
+    titles = [title for title in dict.fromkeys(candidates) if title]
+    if not titles or not wanted:
+        return credits
+    targets = [Page(site, title) for title in titles]
+    try:
+        # 消费生成器即可：`preloadpages` 会把正文写回这些 Page 对象（每批 50 个）
+        for _ in site.preloadpages(targets, groupsize=50, content=True):
+            pass
+    except Exception as exc:                     # noqa: BLE001  批量读失败就别硬算
+        pywikibot.warning(f"批量读译者署名失败（{exc}）")
+        return credits
+    for page in targets:
+        try:
+            text = page.text or ""
+        except Exception as exc:                 # noqa: BLE001
+            pywikibot.warning(f"{page.title()}：读正文失败（{exc}）")
+            continue
+        names = [name for name in translation_annotators(text) if name in wanted]
+        if not names:
+            continue
+        points = translation_points(_translated_bytes(text))
+        if points <= 0:
+            continue
+        credits[page.title()] = {"users": names, "points": points}
+        pywikibot.output(f"  @ 译者署名：{page.title()} → " + "、".join(names))
+    return credits
+
+
+def backfill_translation_lines(credits: Dict[str, dict], scoreboard_text: str
+                               ) -> Dict[str, Dict[str, List[str]]]:
+    """给「署名者名下还没有这一页的翻译行」补分行，返回 `{用户: {类别: [行]}}`。
+
+    `PANI PANI` 这类没有任何人编辑摘要写过「翻译歌词」的页面，只有靠署名才拿得到分。
+    已经有行的（`肠肝胆` 搬家之后）不会重复加。多人共同署名时按人数均分。
+    """
+    existing = existing_score_keys(scoreboard_text)
+    additions: Dict[str, Dict[str, List[str]]] = {}
+    for title, info in credits.items():
+        names = info.get("users") or []
+        points = float(info.get("points") or 0)
+        if not names or points <= 0:
+            continue
+        share = adjust(points / len(names))
+        for name in names:
+            if (name, TRANSLATION_SCORE_CATEGORY, title) in existing:
+                continue
+            additions.setdefault(name, {}).setdefault(
+                TRANSLATION_SCORE_CATEGORY, []).append(scored_line(title, share))
+    return additions
+
+
+def rescore_want(site):
+    """`rescore_scoreboard` 用的回调：按当前规则算「创建榜单」「创建P主…」的分值。
+
+    榜单看标题表（不联网）；P主条目看创建那一版（记录里有 revid 就用它，否则用页面
+    第一版）。其它类别不重算——创建歌曲 1.5 分、注音 0.2 分是常数。
+    """
+    def want(category: str, title: str, record: Optional[dict]):
+        if category == RANKING_SCORE_CATEGORY:
+            return ranking_points(title), None
+        if category == ARTICLE_SCORE_CATEGORY:
+            result = article_creation_points(Page(site, title), (record or {}).get("revid"))
+            return result
+        return None
+    return want
 
 
 def collect_additions(contributions: Sequence[dict], preset,
@@ -277,6 +373,7 @@ def run_once(site, target: str = TARGET_DEFAULT, write: bool = False,
     state.setdefault(EVENT_START_KEY, time.mktime(start.timetuple()))
 
     additions: Dict[str, Dict[str, List[str]]] = {}
+    candidates: List[str] = category_titles(scoreboard_text, TRANSLATION_SCORE_CATEGORY)
     for username in users:
         stored = None if refresh else _as_datetime(state.get(username))
         since = max(stored or scan_start, scan_start)
@@ -285,6 +382,14 @@ def run_once(site, target: str = TARGET_DEFAULT, write: bool = False,
         found = collect_additions(contributions, preset, since, scan_end)
         if found:
             additions[username] = found
+        for contribution in contributions:
+            stamp = _as_datetime(contribution.get("timestamp"))
+            if stamp is None or not in_window(stamp, since, scan_end):
+                continue
+            comment = contribution.get("comment") or ""
+            if (contribution.get("new") or "移动页面" in comment
+                    or any(keyword in comment for keyword in TRANSLATION_KEYWORDS)):
+                candidates.append(contribution.get("title") or "")
         state[username] = now.timestamp()
 
     targets = score_targets(scoreboard_text)
@@ -292,7 +397,27 @@ def run_once(site, target: str = TARGET_DEFAULT, write: bool = False,
     if redirects:
         pywikibot.output("计分板上的重定向: "
                          + "、".join(f"{old} → {new}" for old, new in redirects.items()))
-    scoreboard_text, added = add_score_lines(scoreboard_text, additions, redirects)
+    if refresh:
+        additions, dropped = drop_known_additions(additions, scoreboard_text, redirects)
+        if dropped:
+            pywikibot.output(f"--refresh：{dropped} 行页面上已经有了，跳过"
+                             "（同一次编辑不会因为字节口径变了再记一行）")
+    # 页面信息栏里写明的译者：分归译者，不归「把译文献上去」的人（见 `vj_translate`）
+    credits = translation_credits(site, candidates, users)
+    scoreboard_text, added = add_score_lines(scoreboard_text, additions, redirects,
+                                             credits={page: info["users"]
+                                                      for page, info in credits.items()})
+    backfill = backfill_translation_lines(credits, scoreboard_text)
+    if backfill:
+        scoreboard_text, added_more = add_score_lines(scoreboard_text, backfill, redirects)
+        added += added_more
+    recorded = state.get(RESCORED_KEY) or {}
+    if isinstance(recorded, dict):
+        scoreboard_text, rescored, recorded = rescore_scoreboard(
+            scoreboard_text, rescore_want(site), recorded)
+        if rescored:
+            pywikibot.output(f"按当前规则重算 {rescored} 行（评委手改过的行不动）")
+        state[RESCORED_KEY] = recorded
     ranking_text = rebuild_ranking(ranking_text, scoreboard_text)
     scores = collect_scores(scoreboard_text)
     pywikibot.output(f"本轮新增 {added} 行；计分板共 {len(scores)} 人")

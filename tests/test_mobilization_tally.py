@@ -1,8 +1,8 @@
 """动员令计分（bots/mobilization_tally）的单测：全部离线，不读写维基。
 
 口径对照：`Vocawiki:动员令/2027年冬/计分规则`
-（歌曲 1.5、翻译 字节/150、注音 0.2、榜单 20 或 25、模板 每 10 链接 1 分、
-P主等条目 字节/200、内容扩充 ≥500 字节）。
+（歌曲 1.5、翻译 字节/150、注音 0.2、榜单按系列 10/15/20/30、模板 每 10 链接 1 分、
+P主等条目 字节/200 且按创建版本、内容扩充 ≥500 字节）。
 """
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -61,7 +61,8 @@ class FakePage:
 
 
 def _contribution(page, **kwargs):
-    data = {"page": page, "ns": 0, "new": True, "minor": False, "comment": "", "revid": 1}
+    data = {"page": page, "ns": 0, "new": True, "minor": False, "comment": "",
+            "revid": 1, "user": "甲"}
     data.update(kwargs)
     return data
 
@@ -80,9 +81,13 @@ class ScoreMathTest(TestCase):
     def test_furigana_is_point_two(self):
         self.assertEqual(0.2, pr.FURIGANA_POINTS)
 
-    def test_ranking_is_20_or_25_for_u_issues(self):
+    def test_ranking_points_follow_the_series_table(self):
         self.assertEqual(20, pr.ranking_points("周刊VOCAL Character & UTAU排行榜341"))
-        self.assertEqual(25, pr.ranking_points("周刊UTAU排行榜340"))
+        self.assertEqual(20, pr.ranking_points("周刊UTAU排行榜340"))
+        self.assertEqual(15, pr.ranking_points("周刊虚拟歌手外语排行榜112"))
+        self.assertEqual(10, pr.ranking_points("NICONICO VOCALOID SONGS TOP20/第196期"))
+        self.assertEqual(30, pr.ranking_points("NICONICO VOCALOID SONGS TOP20/2026年"))
+        self.assertEqual(20, pr.ranking_points("虚拟歌手外语排行榜特刊25"))
 
     def test_template_counts_ten_links_per_point(self):
         self.assertIsNone(pr.template_points(0))
@@ -111,9 +116,21 @@ class ByteTest(TestCase):
         raw = count_bytes_simple(text)
         self.assertEqual(round(raw * 0.25), count_bytes(text))
 
-    def test_playlist_counts_half(self):
+    def test_playlist_counts_a_tenth(self):
         text = "{{playlist|" + "y" * 100 + "}}"
-        self.assertEqual(round(count_bytes_simple(text) / 2), count_bytes(text))
+        self.assertEqual(round(count_bytes_simple(text) / 10), count_bytes(text))
+
+    def test_album_templates_count_a_tenth(self):
+        """规则那句「歌曲列表以及专辑列表和专辑信息栏…只计算十分之一」。"""
+        for name in ("Tracklist", "Album Infobox"):
+            text = "{{" + name + "|" + "y" * 100 + "}}"
+            self.assertEqual(round(count_bytes_simple(text) / 10), count_bytes(text), name)
+
+    def test_unclosed_playlist_still_gets_the_discount(self):
+        """`Sa骨` 的创建版本：`{{Playlist|` 忘了收尾，折扣不能整段失效。"""
+        rows = "\n".join(["{{Songcard|a=" + "x" * 96 + "}}" for _ in range(5)])
+        text = "{{Playlist|\n" + rows
+        self.assertEqual(round(count_bytes_simple(text) / 10), count_bytes(text))
 
     def test_nested_mechanical_rows_are_found(self):
         """作品行套在 `{{Producer}}` 里时也要算得到（只看最外层会一个都数不到）。"""
@@ -130,13 +147,330 @@ class ByteTest(TestCase):
         total = count_bytes_simple(text)
         row_bytes = count_bytes_simple(row) * 5
         only_playlist = count_bytes_simple(inner) - row_bytes   # 包在 playlist 里、不是作品行
-        expected = round(total - row_bytes * 3 / 4 - only_playlist / 2)
+        expected = round(total - row_bytes * 3 / 4 - only_playlist * 9 / 10)
         self.assertEqual(expected, count_bytes(text))
         self.assertGreater(count_bytes(text), 100, "扣两遍会算成 0（Pinata 那次）")
 
     def test_producer_song_outside_a_playlist_is_not_halved(self):
         row = "{{Producer Song|name=" + "x" * 396 + "}}"
         self.assertEqual(round(count_bytes_simple(row) / 4), count_bytes(row))
+
+
+class RankingPointsTableTest(TestCase):
+    """榜单按系列查表计分（[[Special:Diff/292667]]）。
+
+    变体优先于系列：特刊 20、年刊/年榜/年度/「…2026年」30、半年榜 10。
+    """
+
+    def test_single_chart_series_score_10(self):
+        for title in ("Biliboard术力口周榜/第1期",
+                      "Bili Board初音未来独唱曲Top39榜/第2期",
+                      "BiliboardB站热门钻头榜TOP15/第1期",
+                      "NICONICO VOCALOID SONGS TOP20/第196期",
+                      "月刊VOCALOID TOP30 2026年11月号",
+                      "周刊MikuMiku排行榜",
+                      "不定期刊VOCALOID排行榜",
+                      "增刊VOCALOID排行榜"):
+            self.assertEqual(10, pr.ranking_points(title), title)
+
+    def test_two_chart_series_score_15(self):
+        for title in ("周刊虚拟歌手外语排行榜112",
+                      "月刊虚拟歌手外语排行榜202610",
+                      "日刊虚拟歌手外语排行榜"):
+            self.assertEqual(15, pr.ranking_points(title), title)
+
+    def test_u_issues_score_20(self):
+        for title in ("周刊UTAU排行榜62",
+                      "周刊VOCALOID & UTAU排行榜356·298",
+                      "周刊VOCAL Character & UTAU排行榜930·872"):
+            self.assertEqual(20, pr.ranking_points(title), title)
+
+    def test_special_issues_score_20(self):
+        self.assertEqual(20, pr.ranking_points("虚拟歌手外语排行榜特刊25"))
+
+    def test_annual_issues_score_30(self):
+        for title in ("年刊虚拟歌手外语排行榜2025",
+                      "Biliboard2024术力口年榜TOP50",
+                      "Bili Board术力口2025年度榜单top100",
+                      "NICONICO VOCALOID SONGS TOP20/2026年"):
+            self.assertEqual(30, pr.ranking_points(title), title)
+
+    def test_half_year_issues_score_10(self):
+        for title in ("Bili Board术力口2026上半年度榜单top50",
+                      "NICONICO VOCALOID SONGS TOP20/2026上半期"):
+            self.assertEqual(10, pr.ranking_points(title), title)
+
+    def test_unknown_series_falls_back_to_10(self):
+        pr._UNKNOWN_RANKING_SERIES.discard("某个新榜单/第1期")
+        self.assertEqual(10, pr.ranking_points("某个新榜单/第1期"))
+
+
+class ArticleCategoryTest(TestCase):
+    """P主条目扩大到 音乐专辑 / 活动 / 概念 / 用语，`演唱会` 仍然算。"""
+
+    def test_new_article_categories_count(self):
+        for name in ("音乐专辑", "活动", "概念", "用语", "演唱会"):
+            page = FakePage("某条目", "x" * 400, [name])
+            self.assertEqual("[[某条目]]（+2.00）",
+                             pr.vj_create_producer(_contribution(page)), name)
+
+    def test_unrelated_categories_still_do_not_count(self):
+        page = FakePage("某条目", "x" * 400, ["日本音乐作品"])
+        self.assertIsNone(pr.vj_create_producer(_contribution(page)))
+
+
+class ProducerCreationRevisionTest(TestCase):
+    """P主条目按创建那一版的字节计分，不用当前版本。"""
+
+    def test_creation_revision_is_used(self):
+        page = FakePage("大漠波新", "x" * 40000, ["P主"])
+        with mock.patch.object(pr, "revision_text", return_value="x" * 400):
+            self.assertEqual("[[大漠波新]]（+2.00）",
+                             pr.vj_create_producer(_contribution(page)))
+
+    def test_current_text_is_only_the_fallback(self):
+        page = FakePage("大漠波新", "x" * 400, ["P主"])
+        with mock.patch.object(pr, "revision_text", return_value=None), \
+                mock.patch.object(pr, "oldest_revision", return_value=(None, None)):
+            self.assertEqual("[[大漠波新]]（+2.00）",
+                             pr.vj_create_producer(_contribution(page)))
+
+    def test_article_creation_points_uses_the_oldest_revision(self):
+        page = FakePage("大漠波新", "x" * 40000, ["P主"])
+        with mock.patch.object(pr, "oldest_revision", return_value=("x" * 400, 7)):
+            self.assertEqual((2.0, 7), pr.article_creation_points(page))
+
+    def test_article_creation_points_prefers_the_given_revid(self):
+        page = FakePage("大漠波新", "x" * 40000, ["P主"])
+        with mock.patch.object(pr, "revision_text", return_value="x" * 600):
+            self.assertEqual((3.0, 42), pr.article_creation_points(page, 42))
+
+
+class TranslationAnnotationTest(TestCase):
+    """译者署名：`*翻译：{{User|…}}` 三种写法都要认，分数归译者。"""
+
+    def test_template_link_and_bare_name(self):
+        for text in ("*翻译：{{User|月隐夜色}}",
+                     "*翻译：{{user|月隐夜色}}",
+                     "*翻译：[[User:月隐夜色|月隐夜色]]",
+                     "*翻譯：[[U:月隐夜色|月隐夜色]]",
+                     "*译者：月隐夜色"):
+            self.assertEqual(["月隐夜色"], pr.translation_annotators(text), text)
+
+    def test_ref_tail_is_ignored(self):
+        text = ("*翻译：{{User|Wecury}}<ref>歌词转载自"
+                "[https://petitlyrics.com/lyrics/4451801 プチリリ]。</ref>")
+        self.assertEqual(["Wecury"], pr.translation_annotators(text))
+
+    def test_multiple_translators(self):
+        text = "*翻译：{{User|甲}}、[[User:乙|乙]]"
+        self.assertEqual(["甲", "乙"], pr.translation_annotators(text))
+
+    def test_other_credits_are_not_translators(self):
+        self.assertEqual([], pr.translation_annotators("*作词：某某\n*作曲：某某"))
+
+    def _page(self, annotation):
+        text = ("{{LyricsKai|original=あ\n|translated=" + "啊" * 100 + "\n}}\n"
+                + annotation)
+        return FakePage("肠肝胆", text, ["使用VOCALOID的歌曲"])
+
+    def test_editor_who_is_not_the_declared_translator_gets_nothing(self):
+        contribution = _contribution(self._page("*翻译：{{User|月隐夜色}}"),
+                                     new=False, comment="歌词翻译", user="Zhoumou")
+        self.assertIsNone(pr.vj_translate(contribution))
+
+    def test_declared_translator_still_scores(self):
+        contribution = _contribution(self._page("*翻译：{{User|月隐夜色}}"),
+                                     new=False, comment="歌词翻译", user="月隐夜色")
+        self.assertEqual("[[肠肝胆]]（+2.00）", pr.vj_translate(contribution))
+
+    def test_without_annotation_the_editor_scores(self):
+        contribution = _contribution(self._page(""), new=False, comment="歌词翻译",
+                                     user="Zhoumou")
+        self.assertEqual("[[肠肝胆]]（+2.00）", pr.vj_translate(contribution))
+
+
+class TranslationCreditsTest(TestCase):
+    """署名环节：只留报名者，译文为 0 的页面跳过。"""
+
+    def setUp(self):
+        self.pages = {
+            "PANI PANI": "*翻译：{{User|Kuukigyo}}\n"
+                         "{{LyricsKai|original=あ|translated=" + "啊" * 150 + "}}",
+            "站外译者的歌": "*翻译：{{User|某站外用户}}\n"
+                            "{{LyricsKai|original=あ|translated=" + "啊" * 150 + "}}",
+            "没有译文的歌": "*翻译：{{User|Kuukigyo}}\n{{LyricsKai|original=あ}}",
+        }
+
+    def _credits(self, titles, users):
+        class FakeSite:
+            def preloadpages(inner, targets, groupsize=50, content=True):
+                for page in targets:
+                    if page.title() in self.pages:
+                        page.text = self.pages[page.title()]
+                return iter([])
+
+        with mock.patch.object(mt, "Page", side_effect=lambda site, title: FakePage(title)):
+            return mt.translation_credits(FakeSite(), titles, users)
+
+    def test_only_participants_are_credited(self):
+        credits = self._credits(["PANI PANI", "站外译者的歌", "没有译文的歌"],
+                                ["Kuukigyo", "Zhoumou"])
+        # "啊" * 150 = 450 字节 → 450 / 150 = 3.0
+        self.assertEqual({"PANI PANI": {"users": ["Kuukigyo"], "points": 3.0}}, credits)
+
+
+class BackfillTranslationTest(TestCase):
+    """署名者名下还没有这一页的行时补一行；已有的不重复加。"""
+
+    def test_missing_line_is_backfilled(self):
+        scoreboard = "== -{[[U:Kuukigyo|Kuukigyo]]}- ==\n=== 创建歌曲 ===\n#[[某歌]]（+1.50）\n"
+        additions = mt.backfill_translation_lines(
+            {"PANI PANI": {"users": ["Kuukigyo"], "points": 1.5}}, scoreboard)
+        self.assertEqual({"Kuukigyo": {"歌词翻译": ["[[PANI PANI]]（+1.50）"]}}, additions)
+
+    def test_existing_line_is_not_added_again(self):
+        scoreboard = ("== -{[[U:Kuukigyo|Kuukigyo]]}- ==\n=== 歌词翻译 ===\n"
+                      "#[[PANI PANI]]（+1.50）\n")
+        additions = mt.backfill_translation_lines(
+            {"PANI PANI": {"users": ["Kuukigyo"], "points": 1.5}}, scoreboard)
+        self.assertEqual({}, additions)
+
+    def test_multiple_translators_share_the_points(self):
+        additions = mt.backfill_translation_lines(
+            {"合唱曲": {"users": ["甲", "乙"], "points": 3.0}}, SCOREBOARD)
+        for name in ("甲", "乙"):
+            self.assertEqual(["[[合唱曲]]（+1.50）"], additions[name]["歌词翻译"])
+
+
+class RefreshDedupeTest(TestCase):
+    """`--refresh` 重扫时不给同一次编辑再记一行（字节口径变了也一样）。"""
+
+    SCOREBOARD = """== -{[[U:甲|甲]]}- ==
+=== 内容扩充 ===
+#[[东京真中]]（+4.88）
+"""
+
+    def test_known_lines_are_dropped(self):
+        additions = {"甲": {"内容扩充": ["[[东京真中]]（+4.76）"]}}
+        kept, dropped = us.drop_known_additions(additions, self.SCOREBOARD)
+        self.assertEqual({}, kept)
+        self.assertEqual(1, dropped)
+
+    def test_missing_lines_are_kept(self):
+        additions = {"甲": {"内容扩充": ["[[另一个条目]]（+4.76）"]}}
+        kept, dropped = us.drop_known_additions(additions, self.SCOREBOARD)
+        self.assertEqual(0, dropped)
+        self.assertEqual(additions, kept)
+
+    def test_zero_score_line_does_not_block(self):
+        board = ("== -{[[U:甲|甲]]}- ==\n=== 创建P主/歌姬/引擎条目 ===\n"
+                 "#[[某P]]（+0.00）\n")
+        additions = {"甲": {"创建P主/歌姬/引擎条目": ["[[某P]]（+2.00）"]}}
+        kept, dropped = us.drop_known_additions(additions, board)
+        self.assertEqual(0, dropped)
+        self.assertEqual(additions, kept)
+
+
+class RelocateTranslationTest(TestCase):
+    """错记到编辑者名下的翻译行搬到署名者名下（`肠肝胆` 那次）。"""
+
+    SCOREBOARD = """{{../导航}}
+
+== -{[[U:Zhoumou|Zhoumou]]}- ==
+=== 创建歌曲 ===
+#[[肠肝胆]]（+1.50）
+
+=== 歌词翻译 ===
+#[[肠肝胆]]（+10.23）
+
+== -{[[U:月隐夜色|月隐夜色]]}- ==
+=== 歌词翻译 ===
+#[[肠肝胆]]（+10.23）
+#[[彷徨齿轮]]（+5.56）
+"""
+
+    def _run(self, credits):
+        return us.add_score_lines(self.SCOREBOARD, {}, credits=credits)
+
+    def test_wrong_line_is_dropped(self):
+        text, _ = self._run({"肠肝胆": ["月隐夜色"], "彷徨齿轮": ["月隐夜色"]})
+        zhoumou = text.split("== -{[[U:月隐夜色|月隐夜色]]}- ==")[0]
+        self.assertNotIn("（+10.23）", zhoumou, "Zhoumou 不该再拿这条翻译的分")
+        self.assertIn("（+1.50）", zhoumou, "他的创建歌曲分要留着")
+
+    def test_translator_does_not_get_a_second_line(self):
+        text, _ = self._run({"肠肝胆": ["月隐夜色"]})
+        self.assertEqual(1, text.count("[[肠肝胆]]（+10.23）"))
+
+    def test_empty_category_heading_is_removed(self):
+        text, _ = self._run({"肠肝胆": ["月隐夜色"]})
+        zhoumou = text.split("== -{[[U:月隐夜色|月隐夜色]]}- ==")[0]
+        self.assertNotIn("歌词翻译", zhoumou)
+
+    def test_correct_lines_are_untouched(self):
+        text, added = self._run({"彷徨齿轮": ["月隐夜色"]})
+        self.assertEqual(0, added)
+        self.assertIn("#[[彷徨齿轮]]（+5.56）", text)
+
+    def test_running_twice_is_idempotent(self):
+        once, _ = self._run({"肠肝胆": ["月隐夜色"]})
+        twice, added = us.add_score_lines(once, {}, credits={"肠肝胆": ["月隐夜色"]})
+        self.assertEqual(0, added)
+        self.assertEqual(once, twice)
+
+
+class RescoreTest(TestCase):
+    """按当前规则重算已有行；评委手改过的行不动。"""
+
+    SCOREBOARD = """== -{[[U:甲|甲]]}- ==
+=== 创建榜单 ===
+#[[周刊虚拟歌手外语排行榜112]]（+20.00）
+#[[NICONICO VOCALOID SONGS TOP20/2026年]]（+20.00）
+
+== -{[[U:乙|乙]]}- ==
+=== 创建P主/歌姬/引擎条目 ===
+#[[大漠波新]]（+117.12）
+#[[手改过的条目]]（+50.00）
+"""
+
+    @staticmethod
+    def want(category, title, record):
+        if category == pr.RANKING_SCORE_CATEGORY:
+            return pr.ranking_points(title), None
+        if category == pr.ARTICLE_SCORE_CATEGORY:
+            return (2.83, 12345) if title == "大漠波新" else (1.0, 999)
+        return None
+
+    def test_stale_values_are_rewritten(self):
+        text, changes, _ = us.rescore_scoreboard(self.SCOREBOARD, self.want)
+        self.assertIn("#[[周刊虚拟歌手外语排行榜112]]（+15.00）", text)
+        self.assertIn("#[[NICONICO VOCALOID SONGS TOP20/2026年]]（+30.00）", text)
+        self.assertIn("#[[大漠波新]]（+2.83）", text)
+        # 没有记录的行一律当作机器人早期写的（`手改过的条目` 也在其中），这是第一轮的行为
+        self.assertEqual(4, changes)
+
+    def test_judge_edit_is_left_alone(self):
+        recorded = {pr.ARTICLE_SCORE_CATEGORY: {"手改过的条目": {"points": 42.0, "revid": 1}}}
+        text, _, _ = us.rescore_scoreboard(self.SCOREBOARD, self.want, recorded)
+        self.assertIn("#[[手改过的条目]]（+50.00）", text)
+
+    def test_records_hold_the_written_values_and_revid(self):
+        _, _, recorded = us.rescore_scoreboard(self.SCOREBOARD, self.want)
+        self.assertEqual({"points": 2.83, "revid": 12345},
+                         recorded[pr.ARTICLE_SCORE_CATEGORY]["大漠波新"])
+
+    def test_second_run_changes_nothing(self):
+        once, _, recorded = us.rescore_scoreboard(self.SCOREBOARD, self.want)
+        twice, changes, _ = us.rescore_scoreboard(once, self.want, recorded)
+        self.assertEqual(0, changes)
+        self.assertEqual(once, twice)
+
+    def test_other_categories_are_not_touched(self):
+        text, changes, _ = us.rescore_scoreboard(
+            "== -{[[U:甲|甲]]}- ==\n=== 创建歌曲 ===\n#[[某歌]]（+9.00）\n", self.want)
+        self.assertEqual(0, changes)
+        self.assertIn("#[[某歌]]（+9.00）", text)
 
 
 class LyricsTransclusionTest(TestCase):
@@ -210,14 +544,14 @@ class RankingCategoryTest(TestCase):
     def tearDown(self):
         pr.reset_ranking_categories()
 
-    def test_foreign_ranking_counts_20(self):
+    def test_foreign_ranking_counts_15(self):
         page = FakePage("周刊虚拟歌手外语排行榜112", "", ["周刊虚拟歌手外语排行榜"])
-        self.assertEqual("[[周刊虚拟歌手外语排行榜112]]（+20.00）",
+        self.assertEqual("[[周刊虚拟歌手外语排行榜112]]（+15.00）",
                          pr.vj_create_ranking(_contribution(page)))
 
-    def test_u_issue_still_counts_25(self):
+    def test_u_issue_counts_20(self):
         page = FakePage("周刊UTAU排行榜340", "", ["周刊VOCAL Character & UTAU排行榜"])
-        self.assertEqual("[[周刊UTAU排行榜340]]（+25.00）",
+        self.assertEqual("[[周刊UTAU排行榜340]]（+20.00）",
                          pr.vj_create_ranking(_contribution(page)))
 
     def test_special_issue_is_20_for_now(self):
@@ -238,7 +572,7 @@ class RankingCategoryTest(TestCase):
     def test_regular_slash_titles_still_count(self):
         # `Biliboard术力口周榜/第1期` 这种是真正的一期
         page = FakePage("Biliboard术力口周榜/第1期", "", ["Biliboard术力口周榜"])
-        self.assertEqual("[[Biliboard术力口周榜/第1期]]（+20.00）",
+        self.assertEqual("[[Biliboard术力口周榜/第1期]]（+10.00）",
                          pr.vj_create_ranking(_contribution(page)))
 
     def test_unrelated_page_is_not_a_ranking(self):
@@ -369,13 +703,13 @@ class RankingRuleTest(TestCase):
         u_issue = FakePage("周刊UTAU排行榜340", "", [pr.RANKING_CATEGORY])
         self.assertEqual("[[周刊VOCAL Character & UTAU排行榜341]]（+20.00）",
                          pr.vj_create_ranking(_contribution(normal)))
-        self.assertEqual("[[周刊UTAU排行榜340]]（+25.00）",
+        self.assertEqual("[[周刊UTAU排行榜340]]（+20.00）",
                          pr.vj_create_ranking(_contribution(u_issue)))
 
-    def test_irregular_rankings_also_count(self):
-        # 「不定期刊」「增刊」这些也挂在同一个分类下，按普通榜单 20 分
+    def test_irregular_rankings_score_10(self):
+        # 「不定期刊」「增刊」这些只有主榜，按 10 分
         page = FakePage("不定期刊MikuMiku排行榜1", "", [pr.RANKING_CATEGORY])
-        self.assertEqual("[[不定期刊MikuMiku排行榜1]]（+20.00）",
+        self.assertEqual("[[不定期刊MikuMiku排行榜1]]（+10.00）",
                          pr.vj_create_ranking(_contribution(page)))
 
     def test_other_pages_are_not_rankings(self):

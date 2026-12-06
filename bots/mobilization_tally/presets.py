@@ -3,15 +3,18 @@
 一个「计分项」= 一条贡献 → 一行计分板文本（`[[页面]]（+1.50）`）或 None。
 判定只依赖站内事实（分类、编辑摘要、正文），不做质量判断——「非机翻」「有来源」这些留给评委。
 
-口径出处（2026-11-21 与用户确认）：
+口径出处（2026-11-21 与用户确认，2026-12-04 按 [[Special:Diff/292667]] 修订）：
   * 创建歌曲 1.5 分（歌词写在内联 `{{LyricsKai}}` 里，或放在 `{{歌词:曲名}}`
     这类独立模板里，都算）；
-  * 翻译 = `translated` 字节 / 150；
+  * 翻译 = `translated` 字节 / 150；分数记在页面上写明的译者名下
+    （见 `translation_annotators`），页面没写译者才记给编辑者；
   * 注音 0.2 分；
-  * 榜单 20 分，标题含「周刊UTAU排行榜」（U刊）25 分；榜单按 `Category:榜单` 的
-    分类树判定，`…/门番`、`…/冠军曲` 这类辅助页不算；
+  * 榜单按内容多寡计分：只有主榜 10 分、双榜单 15 分、U榜（两个榜单以上）20 分、
+    年刊 30 分、特刊默认 20 分；系列与分值的对应见 `RANKING_SERIES_POINTS`。
+    榜单按 `Category:榜单` 的分类树判定，`…/门番`、`…/冠军曲` 这类辅助页不算；
   * 大家族模板 每 10 个（蓝链）链接 1 分，至少要 2 个；
-  * P主 / 歌姬 / 引擎 / 演唱会等条目 = 有效字节 / 200（不足 100 字节即 0 分，不写行）；
+  * P主 / 歌姬 / 引擎 / 音乐专辑 / 活动 / 概念 / 用语等条目 = 有效字节 / 200
+    （不足 100 字节即 0 分，不写行）；字节数按**创建那一版**算，后续扩充另有「内容扩充」；
   * 内容扩充同上，但该笔原始增量要 ≥ 500 字节；
   * 「搬运自某站 / 导入自某站」的页面不算「创建」——那些条目在源站早就存在
     （见 `is_imported_creation`）。
@@ -36,13 +39,53 @@ from utils.utils import find_templates, get_links_in_template
 SONG_POINTS = 1.5
 TRANSLATION_BYTES_PER_POINT = 150
 FURIGANA_POINTS = 0.2
-RANKING_POINTS = 20
-RANKING_U_POINTS = 25
-RANKING_U_MARKER = "周刊UTAU排行榜"
 TEMPLATE_LINKS_PER_POINT = 10
 TEMPLATE_MIN_LINKS = 2
 ARTICLE_BYTES_PER_POINT = 200
 EXPAND_MIN_BYTES = 500
+
+# ---------------------------------------------------------------- 榜单分值
+
+# 规则（`/计分规则` §榜单，2026-12-04 修订，见 [[Special:Diff/292667]]）：
+# 「按榜单的内容多寡来分别取分。如Biliboard术力口周榜和NICONICO VOCALOID SONGS TOP20
+#  这种只有主榜的算10分，周刊虚拟歌手外语排行榜这种有双榜单的算15分，而U榜这种有两个
+#  榜单以上的改成20分，年刊则为30分。特刊交给主持人复核处理，默认为20分。」
+#
+# 机器人不猜页面结构，按系列查表；表里查不到的按 10 分算并在日志里警告，
+# 由主持人复核后补进表（新增系列时不用改代码逻辑）。
+RANKING_ANNUAL_POINTS = 30
+RANKING_SPECIAL_POINTS = 20
+RANKING_DEFAULT_POINTS = 10
+# 先看页面变体（年刊 / 特刊 / 半年榜），再看系列前缀。顺序不能换：
+# `Bili Board术力口2026上半年度榜单top50` 里也有「年度」，得先被半年榜拦住。
+RANKING_SPECIAL_RE = re.compile(r"特刊")
+RANKING_HALF_YEAR_RE = re.compile(r"半年度|上半期|下半期")
+RANKING_ANNUAL_RE = re.compile(r"年刊|年榜|(?<!半)年度|\d{4}年$")
+RANKING_SERIES_POINTS = {
+    # 20 分：两个榜单及以上（U 刊）
+    "周刊VOCAL Character & UTAU排行榜": 20,
+    "周刊VOCALOID & UTAU排行榜": 20,
+    "周刊UTAU排行榜": 20,
+    # 15 分：主榜 + 新曲榜
+    "周刊虚拟歌手外语排行榜": 15,
+    "月刊虚拟歌手外语排行榜": 15,
+    "日刊虚拟歌手外语排行榜": 15,
+    # 20 分：系列主页面 / 没标期的特刊，按「特刊默认为 20 分」处理
+    "虚拟歌手外语排行榜": 20,
+    # 10 分：只有主榜
+    "NICONICO VOCALOID SONGS TOP20": 10,
+    "Biliboard术力口周榜": 10,
+    "Biliboard": 10,
+    "Bili Board": 10,
+    "月刊VOCALOID TOP30": 10,
+    "月刊MikuMiku排行榜": 10,
+    "周刊MikuMiku排行榜": 10,
+    "不定期刊VOCALOID排行榜": 10,
+    "不定期刊MikuMiku排行榜": 10,
+    "不定期刊VOCAL Character排行榜": 10,
+    "增刊VOCALOID排行榜": 10,
+}
+_UNKNOWN_RANKING_SERIES: set = set()
 
 # ---------------------------------------------------------------- 站内分类
 
@@ -82,8 +125,11 @@ RANKING_CATEGORY = "周刊VOCAL Character & UTAU排行榜"
 NAVBOX_CATEGORIES = {"P主模板", "虚拟歌手音乐人模板"}
 VOCALIST_TEMPLATE_CATEGORY = "虚拟歌手模板"
 
-# P主 / 歌姬 / 引擎 / 演唱会等条目（`P主` 是 voca.wiki 上的实际分类，moegirl 那边叫「VOCALOID职人」）
-ARTICLE_CATEGORIES = {"P主", "音声合成软件", "演唱会"}
+# P主 / 歌姬 / 引擎 / 音乐专辑 / 活动 / 概念 / 用语等条目（`P主` 是 voca.wiki 上的实际分类，
+# moegirl 那边叫「VOCALOID职人」）。2026-12-04 的修订把「演唱会」换成「音乐专辑/活动/概念/
+# 用语」，演唱会本身属于「活动」，所以继续按这一类计分（现有 30 个页面不受影响）。
+ARTICLE_CATEGORIES = {"P主", "音声合成软件", "演唱会",
+                      "音乐专辑", "活动", "概念", "用语"}
 ARTICLE_CATEGORY_SUFFIX = "角色"
 ARTICLE_CATEGORY_EXCLUDE = {"P主原创角色"}
 
@@ -231,8 +277,28 @@ def translation_points(translated_bytes: int) -> float:
 
 
 def ranking_points(title: str) -> float:
-    """榜单：U刊（`周刊UTAU排行榜…`）25 分，其余 20 分。"""
-    return RANKING_U_POINTS if RANKING_U_MARKER in (title or "") else RANKING_POINTS
+    """榜单条目的分值（规则 `/计分规则` §榜单，见 `RANKING_SERIES_POINTS` 上方注释）。
+
+    先看页面变体：特刊 20 分、年刊 / 年榜 / 年度 / 「…2026年」30 分、
+    半年榜（上半期 / 下半期 / 半年度）10 分；再按系列前缀查表（长前缀优先，
+    所以 `周刊VOCAL Character & UTAU排行榜930·872` 不会被更短的键吃掉）；
+    表里没有的系列按 10 分算，并在日志里提醒补表。
+    """
+    name = title or ""
+    if RANKING_SPECIAL_RE.search(name):
+        return RANKING_SPECIAL_POINTS
+    if RANKING_HALF_YEAR_RE.search(name):
+        return RANKING_DEFAULT_POINTS
+    if RANKING_ANNUAL_RE.search(name):
+        return RANKING_ANNUAL_POINTS
+    for series in sorted(RANKING_SERIES_POINTS, key=len, reverse=True):
+        if name.startswith(series):
+            return float(RANKING_SERIES_POINTS[series])
+    if name not in _UNKNOWN_RANKING_SERIES:
+        _UNKNOWN_RANKING_SERIES.add(name)
+        pywikibot.warning(f"{name}：不在榜单分值表里，按 {RANKING_DEFAULT_POINTS} 分计，"
+                          "请复核后补进 RANKING_SERIES_POINTS")
+    return float(RANKING_DEFAULT_POINTS)
 
 
 def template_points(link_count: int) -> Optional[float]:
@@ -301,6 +367,80 @@ def is_vj_song(page) -> bool:
     return has_lyrics(page)
 
 
+# ---------------------------------------------------------------- 歌词署名
+
+# 歌曲条目信息栏里写明的译者：`*翻译：{{User|月隐夜色}}` / `*翻譯：[[User:x|x]]` /
+# `*译者：某某`。实测站上三种写法都有（`{{User|}}`、`{{user|}}`、`[[User:…|…]]`），
+# 有的还会在行尾挂 `<ref>`。
+TRANSLATION_LINE_RE = re.compile(
+    r"(?m)^[ \t]*[*#]?[ \t]*(?:翻译|翻譯|译者|譯者|翻译者|翻譯者)[ \t]*[:：](?P<value>[^\n]*)$")
+ANNOTATOR_SPLIT_RE = re.compile(r"[、,，/／;；]|和|与|與")
+REF_TAIL_RE = re.compile(r"<ref[^>]*?/>|<ref[^>]*>.*?</ref>", re.S)
+
+
+def _annotator_names(value: str) -> List[str]:
+    """`{{User|甲}}、[[User:乙|乙]]` → `["甲", "乙"]`；认不出名字的片段丢掉。"""
+    names: List[str] = []
+    for piece in ANNOTATOR_SPLIT_RE.split(REF_TAIL_RE.sub("", value or "")):
+        piece = piece.strip()
+        if not piece:
+            continue
+        link = wtp.parse(piece).wikilinks
+        if link:
+            target = (link[0].title or "").strip()
+            lowered = target.lower()
+            for prefix in ("user:", "u:"):
+                if lowered.startswith(prefix):
+                    target = target[len(prefix):].strip()
+                    break
+            else:
+                continue
+            if target and target not in names:
+                names.append(target)
+            continue
+        template = wtp.parse(piece).templates
+        if template:
+            found = find_templates(template, "User", "U")
+            if not found:
+                continue
+            name = (found[0].get_arg("1").value if found[0].get_arg("1") else "").strip()
+            if name and name not in names:
+                names.append(name)
+            continue
+        # 裸用户名：没有链接也没有模板
+        bare = re.sub(r"\s+", " ", piece).strip()
+        if bare and len(bare) <= 40 and not re.search(r"[<>\[\]{}|=]", bare):
+            if bare not in names:
+                names.append(bare)
+    return names
+
+
+def translation_annotators(text: str) -> List[str]:
+    """页面信息栏里写明的译者（去重、保序）；没写译者返回空列表。
+
+    计分只看「有没有写」，不看译得好不好——那是评委的事。署名可能有多个
+    （合作翻译），调用方决定怎么分。
+    """
+    names: List[str] = []
+    for match in TRANSLATION_LINE_RE.finditer(text or ""):
+        for name in _annotator_names(match.group("value")):
+            if name not in names:
+                names.append(name)
+    return names
+
+
+def _translated_bytes(text: str) -> int:
+    """译文有效字节：所有 `{{LyricsKai}}` 的 `translated` 参数之和。"""
+    blocks = find_templates(wtp.parse(text or "").templates, "LyricsKai", loose=True)
+    total = 0
+    for block in blocks:
+        arg = block.get_arg("translated")
+        if arg is None:
+            continue
+        total += count_bytes_simple((arg.value or "").strip())
+    return total
+
+
 # ---------------------------------------------------------------- 各项判定
 
 def vj_create_song(contribution) -> Optional[str]:
@@ -313,24 +453,30 @@ def vj_create_song(contribution) -> Optional[str]:
 
 
 def vj_translate(contribution) -> Optional[str]:
-    """歌词翻译：摘要里写了「翻译歌词 / 歌词翻译」，按 `translated` 字节 / 150 计分。"""
+    """歌词翻译：摘要里写了「翻译歌词 / 歌词翻译」，按 `translated` 字节 / 150 计分。
+
+    分记给谁看页面上的署名：条目写了译者（`*翻译：{{User|…}}`）时，这位编辑只是把
+    译文献上去，分归译者——所以这里返回 None，由 `mobilization_tally` 的署名环节
+    补记（`肠肝胆` 记到 Zhoumou 头上就是这么错的）。页面没写译者时才记给编辑者。
+    """
     if not contribution_filter(contribution, new=False):
         return None
     comment = contribution.get("comment") or ""
     if not any(keyword in comment for keyword in TRANSLATION_KEYWORDS):
         return None
     page: Page = contribution["page"]
-    blocks = find_templates(wtp.parse(page.text or "").templates, "LyricsKai", loose=True)
-    if not blocks:
+    text = page.text or ""
+    if not find_templates(wtp.parse(text).templates, "LyricsKai", loose=True):
         pywikibot.warning(f"{page.title()}：摘要说是翻译，但没找到 {{LyricsKai}}")
         return None
-    translated_bytes = 0
-    for block in blocks:
-        arg = block.get_arg("translated")
-        if arg is None:
-            continue
-        translated_bytes += count_bytes_simple((arg.value or "").strip())
+    translated_bytes = _translated_bytes(text)
     if translated_bytes == 0:
+        return None
+    annotators = translation_annotators(text)
+    editor = contribution.get("user")
+    if annotators and editor not in annotators:
+        pywikibot.output(f"{page.title()}：页面写的译者是 " + "、".join(annotators)
+                         + f"，不记给 {editor}")
         return None
     return scored_line(page.title(), translation_points(translated_bytes))
 
@@ -348,7 +494,7 @@ def vj_furigana(contribution) -> Optional[str]:
 
 
 def vj_create_ranking(contribution) -> Optional[str]:
-    """创建榜单条目：U刊 25 分，其余 20 分（暂时也算 20 分的是特刊）。
+    """创建榜单条目：按系列与页面变体查表计分（见 ``ranking_points``）。
 
     榜单系列不止「周刊VOCAL Character & UTAU排行榜」一个：外语排行榜的日刊 / 月刊 /
     周刊、Biliboard、NICONICO TOP20、月刊 TOP30、年榜……都挂在 `Category:榜单` 下面，
@@ -452,27 +598,105 @@ def vj_create_producer_template(contribution, links: Optional[Sequence[str]] = N
     return scored_line(page.title(), points)
 
 
-def vj_create_producer(contribution) -> Optional[str]:
-    """创建 P主 / 歌姬 / 引擎 / 演唱会等条目：有效字节 / 200。
+def vj_create_producer(contribution, text: Optional[str] = None) -> Optional[str]:
+    """创建 P主 / 歌姬 / 引擎 / 音乐专辑 / 活动 / 概念 / 用语等条目：有效字节 / 200。
+
+    字节数按**这一版**（贡献对应的 `revid`，也就是创建那一版）算，不是当前版本：
+    条目后来被扩充的部分另有「内容扩充」一项，用当前版本算会让同一个条目越算越多
+    （大漠波新创建时 566 字节，现在是 4.4 万字节，按当前版本算是 117.12 分）。
 
     有效字节不足一百分（0.00 分）时返回 None：那种行是字节数算塌了的产物
     （Pinata 那次把同一批字节扣了两遍），写在计分板上只会误导评委。
+    `text` 可注入，便于单测。
     """
     if not contribution_filter(contribution):
         return None
     page: Page = contribution["page"]
     if not is_article_category(category_names(page)):
         return None
-    points = article_points(count_bytes(page.text or ""))
+    if text is None:
+        result = article_creation_points(page, contribution.get("revid"))
+        if result is None:
+            pywikibot.warning(f"{page.title()}：读不到 revid {contribution.get('revid')} 的正文，"
+                              "退回当前版本计分")
+            text = page.text or ""
+        else:
+            points, _ = result
+            return scored_line(page.title(), points) if points > 0 else None
+    points = article_points(count_bytes(text))
     if points <= 0:
         return None
     return scored_line(page.title(), points)
 
 
 def _revision_text(revision) -> str:
+    """从 revision 里取正文：兼容 `'*'`、`slots.main['*']`、`slots.main['content']`。
+
+    三种形状都见过：`page.revisions(content=True)` 给第一种，`formatversion=2` 的
+    原始接口给最后一种。取不到就抛 `KeyError`，由调用方决定怎么兜底。
+    """
     if '*' in revision:
         return revision['*']
-    return revision['slots']['main']['*']
+    main = revision['slots']['main']
+    if '*' in main:
+        return main['*']
+    return main['content']
+
+
+def revision_text(page: Page, revid: Optional[int]) -> Optional[str]:
+    """指定版本（`revid`）的正文；查不到返回 None。
+
+    直接按 `revids` 查，不走 `page.revisions()`：条目很老时创建那一版早就落在最近
+    100 版之外了（`revision_pair` 的 `limit` 兜不住），按 revid 查没有这个问题。
+    """
+    if not revid:
+        return None
+    site = page.site
+    try:
+        data = site.simple_request(action="query", prop="revisions", revids=str(revid),
+                                   rvprop="content", rvslots="main",
+                                   formatversion="2").submit()
+    except Exception as exc:                         # noqa: BLE001  查不到交给调用方兜底
+        pywikibot.warning(f"{page.title()}：读 revid {revid} 失败（{exc}）")
+        return None
+    for item in ((data or {}).get("query") or {}).get("pages") or []:
+        for revision in item.get("revisions") or []:
+            try:
+                return _revision_text(revision)
+            except (KeyError, TypeError):
+                return None
+    return None
+
+
+def oldest_revision(page: Page):
+    """`(第一版正文, revid)`：页面最早的那一版；读不到返回 `(None, None)`。"""
+    try:
+        revision = page.oldest_revision
+    except Exception as exc:                         # noqa: BLE001
+        pywikibot.warning(f"{page.title()}：读最早版本失败（{exc}）")
+        return None, None
+    if not revision:
+        return None, None
+    revid = revision.get("revid") if hasattr(revision, "get") else None
+    try:
+        return _revision_text(revision), revid
+    except (KeyError, TypeError):
+        return revision_text(page, revid), revid
+
+
+def article_creation_points(page: Page, revid: Optional[int] = None):
+    """条目按**创建版本**计分：返回 `(分数, 用到的 revid)`；正文读不到返回 None。
+
+    给了 `revid`（贡献对应的那一版）就按它算；没给或读不到时退回页面第一版——
+    重算计分板上早期写下的行时没有记录 revid，只能这样找。
+    """
+    used = revid
+    text = revision_text(page, revid) if revid else None
+    if text is None:
+        text, used = oldest_revision(page)
+    if text is None:
+        return None
+    return article_points(count_bytes(text)), used
 
 
 def revision_pair(page: Page, revid: Optional[int], limit: int = 100):
@@ -522,24 +746,30 @@ def vj_expand_article(contribution, texts=None) -> Optional[str]:
 
 Preset = Dict[str, Callable[..., Optional[str]]]
 
+# 计分板上的类别名（`=== 创建榜单 ===` 那种小节标题）。重算 / 搬家都要按这几个名字找行，
+# 所以定成常量，别在两处各写一遍字面量。
+TRANSLATION_SCORE_CATEGORY = "歌词翻译"
+RANKING_SCORE_CATEGORY = "创建榜单"
+ARTICLE_SCORE_CATEGORY = "创建P主/歌姬/引擎条目"
+
 # 排行榜的固定列（顺序即规则页的顺序；页面里多出来的类别会追加在后面）
 CATEGORY_ORDER = (
     "创建歌曲",
-    "歌词翻译",
+    TRANSLATION_SCORE_CATEGORY,
     "歌词注音",
-    "创建榜单",
+    RANKING_SCORE_CATEGORY,
     "创建大家族模板",
-    "创建P主/歌姬/引擎条目",
+    ARTICLE_SCORE_CATEGORY,
     "内容扩充",
 )
 
 VJ_2027_WINTER: Preset = {
     "创建歌曲": vj_create_song,
-    "歌词翻译": vj_translate,
+    TRANSLATION_SCORE_CATEGORY: vj_translate,
     "歌词注音": vj_furigana,
-    "创建榜单": vj_create_ranking,
+    RANKING_SCORE_CATEGORY: vj_create_ranking,
     "创建大家族模板": vj_create_producer_template,
-    "创建P主/歌姬/引擎条目": vj_create_producer,
+    ARTICLE_SCORE_CATEGORY: vj_create_producer,
     "内容扩充": vj_expand_article,
 }
 

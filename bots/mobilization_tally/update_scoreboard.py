@@ -10,7 +10,9 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import wikitextparser as wtp
 
-from bots.mobilization_tally.presets import CATEGORY_ORDER
+from bots.mobilization_tally.presets import (ARTICLE_SCORE_CATEGORY, CATEGORY_ORDER,
+                                             RANKING_SCORE_CATEGORY,
+                                             TRANSLATION_SCORE_CATEGORY)
 from bots.mobilization_tally.utils import adjust, format_points, username_to_section_title
 
 USERNAME_SECTION_LEVEL = 2
@@ -34,6 +36,11 @@ VERBATIM_TAGS = ("<poem", "</poem", "<pre", "</pre", "<nowiki", "</nowiki",
                  "<syntaxhighlight", "</syntaxhighlight")
 # 「创建一个页面」类类别：同一个页面只记一行（一页只可能被创建一次）
 CREATION_CATEGORY_PREFIX = "创建"
+
+# 分数记在页面上写明的译者名下的类别（见 `presets.translation_annotators`）
+TRANSLATION_CATEGORY = TRANSLATION_SCORE_CATEGORY
+# 分值会随规则变动的类别：每轮按当前规则重算（评委改过的行不动）
+RESCORE_CATEGORIES = (RANKING_SCORE_CATEGORY, ARTICLE_SCORE_CATEGORY)
 
 
 # ---------------------------------------------------------------- 用户名 / 节
@@ -375,6 +382,171 @@ def _line_score(line: str) -> float:
     return sum(float(match.group(1)) for match in SCORE_RE.finditer(line or ""))
 
 
+def _set_line_score(line: str, points: float) -> str:
+    """把记分行里的第一个 `（+X.XX）` 换掉，缩进、列表符号、别名原样保留。"""
+    match = SCORE_RE.search(line or "")
+    if not match:
+        return line
+    return (line[:match.start()] + f"（+{format_points(points)}）" + line[match.end():])
+
+
+def existing_score_keys(text: str) -> set:
+    """`{(用户名, 类别, 页面)}`——页面上已有的记分行，给「按署名补分」去重用。
+
+    `（+0.00）` 的行不算：那种行本来就会被删掉，不该挡住同一页的正确分值。
+    """
+    keys = set()
+    for user, sections in _sections_by_user(text).items():
+        for name, rows in sections.items():
+            category = LEGACY_CATEGORIES.get(name, name)
+            for key, score in rows:
+                if not score:
+                    continue
+                title = _line_title(key)
+                if title:
+                    keys.add((user, category, title))
+    return keys
+
+
+def drop_known_additions(additions: Dict[str, Dict[str, Sequence[str]]], text: str,
+                         redirects: Optional[Dict[str, str]] = None):
+    """`--refresh` 用：只保留页面上还没有的记分行，返回 `(剩下的行, 丢掉的行数)`。
+
+    重扫历史时会按**现在的**字节口径重算同一次编辑，数字与当年写下的略有出入
+    （`东京真中` 的「内容扩充」就算出了 +4.88 和 +4.76 两个值）；直接追加会给同一次
+    编辑记两行，分数翻倍。所以刷新时按「人 + 类别 + 页面」跳过已有的行，
+    已经在页面上的分值留给评委或 `rescore_lines` 处理。
+    """
+    existing: Dict[Tuple[str, str], set] = {}
+    for user, category, title in existing_score_keys(text):
+        existing.setdefault((user, category), set()).add(_resolve_title(title, redirects))
+    kept: Dict[str, Dict[str, List[str]]] = {}
+    dropped = 0
+    for user, categories in additions.items():
+        for category, lines in categories.items():
+            for line in lines:
+                title = _line_title(line)
+                page = _resolve_title(title, redirects) if title else None
+                if page and page in existing.get((user, category), set()):
+                    dropped += 1
+                    continue
+                kept.setdefault(user, {}).setdefault(category, []).append(line)
+    return kept, dropped
+
+
+def relocate_translation_lines(lines: List[str],
+                               credits: Optional[Dict[str, Sequence[str]]] = None,
+                               redirects: Optional[Dict[str, str]] = None) -> int:
+    """把「歌词翻译」的记分行搬到页面上写明的译者名下，返回改动行数。
+
+    `credits` 是 `{页面: [报名者里的译者…]}`。名单里有这一页、而这一行记在别人名下
+    （`肠肝胆` 就是：页面写的是月隐夜色，编辑摘要却是 Zhoumou 写的「翻译歌词」），
+    就把这行删掉、记到译者名下——译者那边已经有同一页的行时不再重复加，
+    所以同一轮里跑两次、或者每小时跑一轮都不会翻倍。
+    """
+    if not credits:
+        return 0
+    changes = 0
+    moved: List[Tuple[str, str]] = []
+    for user in _usernames(lines):
+        found = _find_section(lines, USERNAME_SECTION_LEVEL, username=user)
+        if found is None:
+            continue
+        _, body_start, body_end = found
+        inside = _find_section(lines, SCORE_SECTION_LEVEL, start=body_start,
+                              stop=body_end, title=TRANSLATION_CATEGORY)
+        if inside is None:
+            continue
+        _, start, end = inside
+        drop: List[int] = []
+        for index in range(start, min(end, len(lines))):
+            title = _line_title(lines[index])
+            if title is None:
+                continue
+            page = _resolve_title(title, redirects)
+            declared = credits.get(page) or credits.get(title)
+            if not declared or user in declared:
+                continue
+            drop.append(index)
+            key = _retitle_line(lines[index], page).strip().lstrip("#*").strip()
+            for name in declared:
+                moved.append((name, key))
+        for index in reversed(drop):
+            del lines[index]
+            changes += 1
+        if drop:
+            _drop_empty_category(lines, user)
+    for user, key in moved:
+        changes += _add_lines_to_category(lines, user, TRANSLATION_CATEGORY, [key],
+                                         redirects)
+    return changes
+
+
+def _drop_empty_category(lines: List[str], user: str) -> None:
+    """删光了记分行之后，把空掉的 `=== 类别 ===` 小节连标题一起去掉。"""
+    found = _find_section(lines, USERNAME_SECTION_LEVEL, username=user)
+    if found is None:
+        return
+    _, body_start, body_end = found
+    inside = _find_section(lines, SCORE_SECTION_LEVEL, start=body_start,
+                           stop=body_end, title=TRANSLATION_CATEGORY)
+    if inside is None:
+        return
+    head, start, end = inside
+    if any(line.strip() for line in lines[start:end]):
+        return
+    tail = end
+    while tail < len(lines) and not lines[tail].strip():
+        tail += 1
+    del lines[head:tail]
+
+
+def rescore_lines(lines: List[str], want, recorded=None):
+    """按当前规则重算 `RESCORE_CATEGORIES` 里已有的行，返回 `(改动行数, 新记录)`。
+
+    `want(类别, 页面, 记录) -> (分数, revid) | None` 由调用方给（可能联网）。
+    `recorded` 是 `{类别: {页面: {"points": 分数, "revid": …}}}`，记录**机器人上一轮
+    写进去的分数**：
+
+    * 页面上那一行的值等于记录值 → 没人动过，可以按新规则改写；
+    * 记录值和页面上的值不同 → 评委手改过，**不动**（也不再写记录，以后一直不动）；
+    * 还没有记录（早期版本写的行）→ 当作机器人写的，重算一遍。
+
+    规则不变时重算出来的值与现值相同，所以每轮跑一遍不会产生编辑。
+    """
+    recorded = {name: dict(items) for name, items in (recorded or {}).items()}
+    changes = 0
+    for user in _usernames(lines):
+        found = _find_section(lines, USERNAME_SECTION_LEVEL, username=user)
+        if found is None:
+            continue
+        _, body_start, body_end = found
+        category: Optional[str] = None
+        for index in range(body_start, min(body_end, len(lines))):
+            heading = _heading(lines[index])
+            if heading is not None:
+                category = heading[1] if heading[0] == SCORE_SECTION_LEVEL else None
+                continue
+            if category not in RESCORE_CATEGORIES:
+                continue
+            title = _line_title(lines[index])
+            if title is None:
+                continue
+            current = _line_score(lines[index])
+            record = recorded.get(category, {}).get(title)
+            if record is not None and abs(record.get("points", 0.0) - current) > 1e-9:
+                continue                        # 评委改过这一行，别碰
+            result = want(category, title, record)
+            if result is None:
+                continue
+            points, revid = result
+            recorded.setdefault(category, {})[title] = {"points": points, "revid": revid}
+            if abs(points - current) > 1e-9:
+                lines[index] = _set_line_score(lines[index], points)
+                changes += 1
+    return changes, recorded
+
+
 def normalise_score_lines(lines: List[str],
                           redirects: Optional[Dict[str, str]] = None) -> int:
     """整理各用户小节里的记分行，返回改动了几行。
@@ -488,22 +660,28 @@ def _normalise_legacy_sections(lines: List[str]) -> None:
 
 def add_score_lines(scoreboard_text: str,
                     additions: Dict[str, Dict[str, Sequence[str]]],
-                    redirects: Optional[Dict[str, str]] = None) -> Tuple[str, int]:
+                    redirects: Optional[Dict[str, str]] = None,
+                    credits: Optional[Dict[str, Sequence[str]]] = None) -> Tuple[str, int]:
     """把 `{用户名: {类别: [行]}}` 追加进计分板文本，返回 `(新文本, 新增行数)`。
 
     只追加、不删除也不改顺序；已经存在的同一行会被跳过（重跑不会翻倍）。
-    每轮还顺手做三件清理（这一轮没有新行时也会做，否则页面上会一直留着）：
+    每轮还顺手做几件清理（这一轮没有新行时也会做，否则页面上会一直留着）：
 
     * 改名前的旧标题小节（`创建周刊`）并进现用名（`创建榜单`）；
     * 记分行里的重定向折到目标页、同一页面只算一次、`（+0.00）` 的行删掉
       （见 ``normalise_score_lines``，`redirects` 由调用方查好传进来）；
+    * 「歌词翻译」的行按页面上的译者署名归位（见 ``relocate_translation_lines``，
+      `credits` 由调用方查好传进来）；
     * 连续空行压成一个（见 ``tighten_layout``）。
+
+    按规则重算已有分值放在追加**之后**（``rescore_scoreboard``）。
     """
     lines = (scoreboard_text or "").split("\n")
     _normalise_legacy_sections(lines)
     # 先清一遍再追加：`（+0.00）`、重定向重复行若还留在页面上，「同一页面只记一行」
     # 会把正确的行也挡在门外（Pinata 重算成 23.53 时就是这样被 0.00 那行挡住的）。
     normalise_score_lines(lines, redirects)
+    relocate_translation_lines(lines, credits, redirects)
     total_added = 0
     for user, categories in additions.items():
         for category in [*CATEGORY_ORDER,
@@ -526,3 +704,30 @@ def score_targets(scoreboard_text: str) -> List[str]:
         if title and title not in titles:
             titles.append(title)
     return titles
+
+
+def category_titles(text: str, category: str) -> List[str]:
+    """计分板里某个类别下的所有页面标题（去重、保序）。
+
+    给「按译者署名归位」找候选页用：光看本轮窗口内的编辑不够，页面上早就写着的
+    `歌词翻译` 行（`肠肝胆` 那行）也要一起核对。
+    """
+    titles: List[str] = []
+    for sections in _sections_by_user(text).values():
+        for name, rows in sections.items():
+            if LEGACY_CATEGORIES.get(name, name) != category:
+                continue
+            for key, _ in rows:
+                title = _line_title(key)
+                if title and title not in titles:
+                    titles.append(title)
+    return titles
+
+
+def rescore_scoreboard(text: str, want, recorded=None):
+    """`rescore_lines` 的整页版本，返回 `(新文本, 改动行数, 新记录)`。"""
+    lines = (text or "").split("\n")
+    changes, recorded = rescore_lines(lines, want, recorded)
+    if not changes:
+        return text, 0, recorded
+    return tighten_layout("\n".join(lines)), changes, recorded

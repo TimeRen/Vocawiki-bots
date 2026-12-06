@@ -409,17 +409,21 @@ def existing_score_keys(text: str) -> set:
 
 
 def drop_known_additions(additions: Dict[str, Dict[str, Sequence[str]]], text: str,
-                         redirects: Optional[Dict[str, str]] = None):
-    """`--refresh` 用：只保留页面上还没有的记分行，返回 `(剩下的行, 丢掉的行数)`。
+                         redirects: Optional[Dict[str, str]] = None,
+                         users: Optional[Sequence[str]] = None):
+    """全量重扫时用：只保留页面上还没有的记分行，返回 `(剩下的行, 丢掉的行数)`。
 
     重扫历史时会按**现在的**字节口径重算同一次编辑，数字与当年写下的略有出入
     （`东京真中` 的「内容扩充」就算出了 +4.88 和 +4.76 两个值）；直接追加会给同一次
-    编辑记两行，分数翻倍。所以刷新时按「人 + 类别 + 页面」跳过已有的行，
-    已经在页面上的分值留给评委或 `rescore_lines` 处理。
+    编辑记两行，分数翻倍。所以按「人 + 类别 + 页面」跳过已有的行，已经在页面上的
+    分值留给评委或 `rescore_lines` 处理。
+
+    `users` 给出时只过滤这几个人（增量运行里只有进度文件缺失的人需要全量重扫）。
     """
     existing: Dict[Tuple[str, str], set] = {}
     for user, category, title in existing_score_keys(text):
         existing.setdefault((user, category), set()).add(_resolve_title(title, redirects))
+    scope = set(users) if users is not None else None
     kept: Dict[str, Dict[str, List[str]]] = {}
     dropped = 0
     for user, categories in additions.items():
@@ -427,7 +431,8 @@ def drop_known_additions(additions: Dict[str, Dict[str, Sequence[str]]], text: s
             for line in lines:
                 title = _line_title(line)
                 page = _resolve_title(title, redirects) if title else None
-                if page and page in existing.get((user, category), set()):
+                if (scope is None or user in scope) and page \
+                        and page in existing.get((user, category), set()):
                     dropped += 1
                     continue
                 kept.setdefault(user, {}).setdefault(category, []).append(line)

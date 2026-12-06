@@ -96,11 +96,22 @@ def participants(site, target: str) -> List[str]:
 
 
 def parse_timestamp(value) -> Optional[datetime]:
-    """把 pywikibot 的时间戳（11.x 里是 ISO 字符串，旧版是 Timestamp）统一成 datetime。"""
+    """把各种时间戳统一成东八区 datetime。
+
+    认三种：`datetime`、pywikibot 11 起的 ISO 字符串（旧版是 `Timestamp` 对象）、
+    以及进度文件里存的 **Unix 秒数**（`datetime.timestamp()` 的 float）。最后这种
+    以前解析不出来，于是每轮都从活动开始重扫——`since` 落回窗口起点，同一次编辑会
+    因为字节口径变了再记一行（2026-12-06 就是靠这个把「内容扩充」记成了两倍）。
+    """
     if isinstance(value, datetime):
         return value.astimezone(CST) if value.tzinfo else value.replace(tzinfo=CST)
     if not value:
         return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return datetime.fromtimestamp(float(value), CST)
+        except (OverflowError, OSError, ValueError):
+            return None
     text = str(value).strip()
     if not text:
         return None
@@ -374,9 +385,12 @@ def run_once(site, target: str = TARGET_DEFAULT, write: bool = False,
 
     additions: Dict[str, Dict[str, List[str]]] = {}
     candidates: List[str] = category_titles(scoreboard_text, TRANSLATION_SCORE_CATEGORY)
+    full_scan: List[str] = []
     for username in users:
         stored = None if refresh else _as_datetime(state.get(username))
         since = max(stored or scan_start, scan_start)
+        if stored is None:
+            full_scan.append(username)
         contributions = user_contributions(site, username, edit_limit)
         pywikibot.output(f"{username}: {len(contributions)} 笔最近编辑，从 {since:%Y-%m-%d %H:%M} 起算")
         found = collect_additions(contributions, preset, since, scan_end)
@@ -397,10 +411,11 @@ def run_once(site, target: str = TARGET_DEFAULT, write: bool = False,
     if redirects:
         pywikibot.output("计分板上的重定向: "
                          + "、".join(f"{old} → {new}" for old, new in redirects.items()))
-    if refresh:
-        additions, dropped = drop_known_additions(additions, scoreboard_text, redirects)
+    if full_scan:
+        additions, dropped = drop_known_additions(additions, scoreboard_text, redirects,
+                                                  users=full_scan)
         if dropped:
-            pywikibot.output(f"--refresh：{dropped} 行页面上已经有了，跳过"
+            pywikibot.output(f"全量重扫（{len(full_scan)} 人）：{dropped} 行页面上已经有了，跳过"
                              "（同一次编辑不会因为字节口径变了再记一行）")
     # 页面信息栏里写明的译者：分归译者，不归「把译文献上去」的人（见 `vj_translate`）
     credits = translation_credits(site, candidates, users)

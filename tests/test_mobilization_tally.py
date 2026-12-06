@@ -371,6 +371,13 @@ class RefreshDedupeTest(TestCase):
         self.assertEqual(0, dropped)
         self.assertEqual(additions, kept)
 
+    def test_only_full_scan_users_are_filtered(self):
+        additions = {"甲": {"内容扩充": ["[[东京真中]]（+4.76）"]},
+                     "乙": {"内容扩充": ["[[东京真中]]（+4.76）"]}}
+        kept, dropped = us.drop_known_additions(additions, self.SCOREBOARD, users=["乙"])
+        self.assertEqual(0, dropped, "只有乙是全量重扫，甲那行该照常加")
+        self.assertEqual(additions, kept)
+
 
 class RelocateTranslationTest(TestCase):
     """错记到编辑者名下的翻译行搬到署名者名下（`肠肝胆` 那次）。"""
@@ -1143,13 +1150,20 @@ class RankingTest(TestCase):
 # ---------------------------------------------------------------- 流程
 
 class WindowTest(TestCase):
-    def test_parse_timestamp_accepts_both_shapes(self):
-        """pywikibot 11 给的是 ISO 字符串，旧版是 Timestamp（datetime 子类）。"""
+    def test_parse_timestamp_accepts_all_shapes(self):
+        """ISO 字符串、pywikibot 的 Timestamp（datetime 子类）、以及进度文件里的
+        Unix 秒数（`datetime.timestamp()`）都认——最后这种以前解析不出来，
+        于是每轮都从活动开始重扫。"""
         self.assertEqual(datetime(2026, 11, 17, 14, 1, 38, tzinfo=CST),
                          mt.parse_timestamp("2026-11-17T06:01:38Z"))
         self.assertEqual(datetime(2026, 11, 17, 14, 1, 38, tzinfo=CST),
                          mt.parse_timestamp(datetime(2026, 11, 17, 6, 1, 38,
                                                      tzinfo=timezone.utc)))
+        epoch = datetime(2026, 12, 6, 11, 50, tzinfo=CST).timestamp()
+        self.assertEqual(datetime(2026, 12, 6, 11, 50, tzinfo=CST),
+                         mt.parse_timestamp(epoch))
+        self.assertEqual(datetime(2026, 12, 6, 11, 50, tzinfo=CST),
+                         mt.parse_timestamp(int(epoch)))
         self.assertIsNone(mt.parse_timestamp(None))
         self.assertIsNone(mt.parse_timestamp(""))
 

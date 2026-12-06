@@ -228,13 +228,78 @@ class ArticleCategoryTest(TestCase):
 
 
 class ProducerCreationRevisionTest(TestCase):
-    """P主条目按创建那一版的字节计分，不用当前版本。"""
+    """P主条目按**进入主命名空间那一版**计分，不用当前版本，也不用草稿第一版。"""
 
-    def test_creation_revision_is_used(self):
-        page = FakePage("大漠波新", "x" * 40000, ["P主"])
-        with mock.patch.object(pr, "revision_text", return_value="x" * 400):
-            self.assertEqual("[[大漠波新]]（+2.00）",
-                             pr.vj_create_producer(_contribution(page)))
+    def setUp(self):
+        pr.reset_creation_revisions()
+
+    def tearDown(self):
+        pr.reset_creation_revisions()
+
+    @staticmethod
+    def _page(title, text, revisions):
+        page = FakePage(title, text, ["P主"])
+        page.revisions = lambda **kwargs: iter(revisions)
+        return page
+
+    @staticmethod
+    def _reader(stub, moved):
+        """按 revid 返回草稿第一版 / 转正版的正文。"""
+        return lambda page, revid: moved if revid == 2 else stub
+
+    def test_move_from_user_page_wins(self):
+        """`大漠波新` 的形状：草稿 566 字节，转正时 44070 字节。"""
+        page = self._page("大漠波新", "x" * 44120, [
+            {"revid": 1, "comment": "创建页面，内容为“{{Producer…”"},
+            {"revid": 2, "comment": "Kuukigyo移动页面[[User:Kuukigyo/草稿/dmbx]]至[[大漠波新]]，不留重定向"},
+            {"revid": 3, "comment": ""},
+        ])
+        with mock.patch.object(pr, "revision_text", side_effect=self._reader("x" * 566, "x" * 44070)):
+            text, revid = pr.creation_revision(page)
+        self.assertEqual((44070, 2), (len(text), revid))
+        with mock.patch.object(pr, "revision_text", side_effect=self._reader("x" * 566, "x" * 44070)):
+            self.assertEqual((220.35, 2), pr.article_creation_points(page))
+
+    def test_direct_creation_uses_the_first_revision(self):
+        page = self._page("Kurage", "x" * 400, [{"revid": 5, "comment": "创建页面…"}])
+        with mock.patch.object(pr, "oldest_revision", return_value=("x" * 400, 5)):
+            text, revid = pr.creation_revision(page)
+        self.assertEqual((400, 5), (len(text), revid))
+
+    def test_rename_inside_main_namespace_is_not_a_creation(self):
+        """主命名空间之间的改名（不是从 User: 移过来）不算「创建」。"""
+        page = self._page("某P", "x" * 400, [
+            {"revid": 1, "comment": "创建页面…"},
+            {"revid": 2, "comment": "甲移动页面[[旧名字]]至[[某P]]：改名"},
+        ])
+        with mock.patch.object(pr, "oldest_revision", return_value=("x" * 400, 1)):
+            text, revid = pr.creation_revision(page)
+        self.assertEqual((400, 1), (len(text), revid))
+
+    def test_history_is_scanned_once_per_page(self):
+        page = self._page("大漠波新", "", [{"revid": 2, "comment": "移动页面[[User:a/b]]至[[大漠波新]]"}])
+        with mock.patch.object(pr, "revision_text", return_value="x" * 400) as reader:
+            pr.creation_revision(page)
+            pr.creation_revision(page)
+        self.assertEqual(1, reader.call_count)
+
+    def test_stub_revid_from_the_contribution_is_ignored(self):
+        """贡献里带的 revid 可能是草稿第一版，不能拿它算分。"""
+        page = self._page("大漠波新", "x" * 44120, [
+            {"revid": 1, "comment": "创建页面…"},
+            {"revid": 2, "comment": "移动页面[[User:a/b]]至[[大漠波新]]"},
+        ])
+        with mock.patch.object(pr, "revision_text", side_effect=self._reader("x" * 566, "x" * 44070)):
+            self.assertEqual((220.35, 2), pr.article_creation_points(page, 1))
+
+    def test_producer_line_uses_the_moved_version(self):
+        page = self._page("大漠波新", "x" * 44120, [
+            {"revid": 1, "comment": "创建页面…"},
+            {"revid": 2, "comment": "移动页面[[User:a/b]]至[[大漠波新]]"},
+        ])
+        with mock.patch.object(pr, "revision_text", side_effect=self._reader("x" * 566, "x" * 44070)):
+            self.assertEqual("[[大漠波新]]（+220.35）",
+                             pr.vj_create_producer(_contribution(page, revid=1)))
 
     def test_current_text_is_only_the_fallback(self):
         page = FakePage("大漠波新", "x" * 400, ["P主"])
@@ -242,16 +307,6 @@ class ProducerCreationRevisionTest(TestCase):
                 mock.patch.object(pr, "oldest_revision", return_value=(None, None)):
             self.assertEqual("[[大漠波新]]（+2.00）",
                              pr.vj_create_producer(_contribution(page)))
-
-    def test_article_creation_points_uses_the_oldest_revision(self):
-        page = FakePage("大漠波新", "x" * 40000, ["P主"])
-        with mock.patch.object(pr, "oldest_revision", return_value=("x" * 400, 7)):
-            self.assertEqual((2.0, 7), pr.article_creation_points(page))
-
-    def test_article_creation_points_prefers_the_given_revid(self):
-        page = FakePage("大漠波新", "x" * 40000, ["P主"])
-        with mock.patch.object(pr, "revision_text", return_value="x" * 600):
-            self.assertEqual((3.0, 42), pr.article_creation_points(page, 42))
 
 
 class TranslationAnnotationTest(TestCase):

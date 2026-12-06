@@ -689,16 +689,61 @@ def oldest_revision(page: Page):
         return revision_text(page, revid), revid
 
 
+# 从用户页草稿转正的移动摘要：`移动页面[[User:Kuukigyo/草稿/dmbx]]至[[大漠波新]]，不留重定向`
+MOVE_FROM_USER_RE = re.compile(
+    r"移动页面\[\[(?:[Uu]ser|[Uu]|用户|用戶)\s*:[^\]]*\]\]至\[\[")
+CREATION_SCAN_LIMIT = 500
+
+# 页面标题 -> (创建版正文, revid)；一轮 job 一个进程，够用
+_CREATION_REVISIONS: Dict[str, tuple] = {}
+
+
+def reset_creation_revisions() -> None:
+    """清空「创建版本」缓存（单测用）。"""
+    _CREATION_REVISIONS.clear()
+
+
+def creation_revision(page: Page):
+    """`(正文, revid)`：页面**进入主命名空间**的那一版。
+
+    从用户页草稿移进来的页面，历史里带着草稿的全部版本：`大漠波新` 的草稿 12-05 03:11
+    以 566 字节开个头，写到 44,070 字节，06:25 才「草稿转正」。按第一版算「创建」只有
+    2.83 分（2026-12-06 反馈）。所以先找**第一条**「移动页面[[User:…]]至…」的版本
+    ——移动产生的空版本，正文就是移进来的内容；找不到（一开始就建在主命名空间）
+    才退回页面第一版。普通改名（主命名空间之间移动）不算「创建」。
+
+    结果按标题缓存：一轮里同一页面只扫一次历史。
+    """
+    title = page.title()
+    if title in _CREATION_REVISIONS:
+        return _CREATION_REVISIONS[title]
+    found = None
+    try:
+        for revision in page.revisions(reverse=True, total=CREATION_SCAN_LIMIT):
+            if not MOVE_FROM_USER_RE.search(revision.get("comment") or ""):
+                continue
+            revid = revision.get("revid")
+            text = revision_text(page, revid)
+            if text is not None:
+                found = (text, revid)
+            break
+    except Exception as exc:                         # noqa: BLE001  读不到历史就退回第一版
+        pywikibot.warning(f"{page.title()}：扫历史找「转正」版本失败（{exc}）")
+    if found is None:
+        found = oldest_revision(page)
+    _CREATION_REVISIONS[title] = found
+    return found
+
+
 def article_creation_points(page: Page, revid: Optional[int] = None):
     """条目按**创建版本**计分：返回 `(分数, 用到的 revid)`；正文读不到返回 None。
 
-    给了 `revid`（贡献对应的那一版）就按它算；没给或读不到时退回页面第一版——
-    重算计分板上早期写下的行时没有记录 revid，只能这样找。
+    「创建版本」= 页面**进入主命名空间**的那一版（见 ``creation_revision``）；参数
+    `revid` 只用来兜底，正常情况下不再需要——贡献里带的 revid 可能是草稿的第一版。
     """
-    used = revid
-    text = revision_text(page, revid) if revid else None
-    if text is None:
-        text, used = oldest_revision(page)
+    text, used = creation_revision(page)
+    if text is None and revid:
+        text, used = revision_text(page, revid), revid
     if text is None:
         return None
     return article_points(count_bytes(text)), used

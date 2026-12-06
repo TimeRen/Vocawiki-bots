@@ -287,8 +287,8 @@ def rescore_want(site):
         if category == RANKING_SCORE_CATEGORY:
             return ranking_points(title), None
         if category == ARTICLE_SCORE_CATEGORY:
-            result = article_creation_points(Page(site, title), (record or {}).get("revid"))
-            return result
+            # 「创建」按进入主命名空间那一版算（草稿转正的页面用移动那一版）
+            return article_creation_points(Page(site, title))
         return None
     return want
 

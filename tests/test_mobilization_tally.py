@@ -660,6 +660,16 @@ class SeedRescoreTest(TestCase):
                          recorded[pr.TEMPLATE_SCORE_CATEGORY]["Template:Sun Fuji"])
         self.assertEqual(1, unrecorded, "没被 seed 的类别照旧只报数")
 
+    def test_seed_can_be_scoped_to_one_page(self):
+        """整类放开会把评委手工加的行一起重算（`Una-Chance!` 那次），所以要能只放一页。"""
+        text, changes, _, unrecorded = us.rescore_scoreboard(
+            self.SCOREBOARD, self.want, seed_categories=[pr.TEMPLATE_SCORE_CATEGORY],
+            seed_pages=["Template:Sun Fuji"])
+        self.assertIn("#[[Template:Sun Fuji]]（+1.50）", text)
+        self.assertIn("#[[Template:FuyuP]]（+0.80）", text, "没点名的页不动")
+        self.assertEqual(1, changes)
+        self.assertEqual(2, unrecorded)
+
     def test_other_categories_stay_untouched(self):
         text, _, _, unrecorded = us.rescore_scoreboard(
             self.SCOREBOARD, self.want, seed_categories=[pr.TEMPLATE_SCORE_CATEGORY])

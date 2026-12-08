@@ -508,7 +508,8 @@ def _drop_empty_category(lines: List[str], user: str) -> None:
     del lines[head:tail]
 
 
-def rescore_lines(lines: List[str], want, recorded=None, seed_categories=()):
+def rescore_lines(lines: List[str], want, recorded=None, seed_categories=(),
+                  seed_pages=()):
     """按当前规则重算 `RESCORE_CATEGORIES` 里**机器人自己写的**行。
 
     `want(类别, 页面, 记录) -> (分数, revid) | None` 由调用方给（可能联网）。
@@ -521,9 +522,11 @@ def rescore_lines(lines: List[str], want, recorded=None, seed_categories=()):
     * 还没有记录 → 来路不明（多半是评委手工加/改的）→ **也不动**，
       只在日志里报个数，提示「要重算就删掉那一行」。
 
-    `seed_categories` 是一次性维护用的例外（命令行 `--seed-rescore 类别`）：列出的一类里
-    连「没有记录」的行也按当前规则重算并补上记录，用来把历史遗留的错值纠正一次。
-    日常运行不会带它，所以评委改过的行仍然受保护。
+    `seed_categories` / `seed_pages` 是一次性维护用的例外（命令行 `--seed-rescore 类别`
+    / `--seed-only-page 页面`）：列出的一类里连「没有记录」的行也按当前规则重算并补上记录，
+    用来把历史遗留的错值纠正一次。**要给 `seed_pages`**：整类放开会把评委手工加的行
+    一起重算（2026-12-08 试跑时 `Una-Chance!` 那两行就被改掉了）。日常运行两个参数都不带，
+    评委改过的行仍然受保护。
 
     规则不变时重算出来的值与现值相同，所以每轮跑一遍不会产生编辑；规则变了也只影响
     机器人自己写的那部分，评委的分值永远优先（2026-12-06 用户要求）。
@@ -532,6 +535,7 @@ def rescore_lines(lines: List[str], want, recorded=None, seed_categories=()):
     """
     recorded = {name: dict(items) for name, items in (recorded or {}).items()}
     seed = set(seed_categories or ())
+    only = set(seed_pages or ())
     changes = 0
     unrecorded = 0
     for user in _usernames(lines):
@@ -553,7 +557,7 @@ def rescore_lines(lines: List[str], want, recorded=None, seed_categories=()):
             current = _line_score(lines[index])
             record = recorded.get(category, {}).get(title)
             if record is None:
-                if category not in seed:
+                if category not in seed or (only and title not in only):
                     unrecorded += 1
                     continue
             elif abs(record.get("points", 0.0) - current) > 1e-9:
@@ -746,10 +750,12 @@ def category_titles(text: str, category: str) -> List[str]:
     return titles
 
 
-def rescore_scoreboard(text: str, want, recorded=None, seed_categories=()):
+def rescore_scoreboard(text: str, want, recorded=None, seed_categories=(),
+                       seed_pages=()):
     """`rescore_lines` 的整页版本，返回 `(新文本, 改动行数, 新记录, 没有记录的行数)`。"""
     lines = (text or "").split("\n")
-    changes, recorded, unrecorded = rescore_lines(lines, want, recorded, seed_categories)
+    changes, recorded, unrecorded = rescore_lines(lines, want, recorded, seed_categories,
+                                                  seed_pages)
     if not changes:
         return text, 0, recorded, unrecorded
     return tighten_layout("\n".join(lines)), changes, recorded, unrecorded

@@ -377,11 +377,12 @@ def run_once(site, target: str = TARGET_DEFAULT, write: bool = False,
              event_end: Optional[datetime] = None,
              refresh: bool = False, ignore_window: bool = False,
              preset_name: str = "vj2027", now: Optional[datetime] = None,
-             seed_rescore: Sequence[str] = ()) -> int:
+             seed_rescore: Sequence[str] = (), seed_pages: Sequence[str] = ()) -> int:
     """跑一轮。返回本轮新增的计分行数。
 
-    `seed_rescore` 是一次性维护开关（命令行 `--seed-rescore 类别`）：列出的一类里
-    连「没有机器人写入记录」的历史行也按当前规则重算一次并补记录。
+    `seed_rescore` / `seed_pages` 是一次性维护开关（命令行 `--seed-rescore 类别` /
+    `--seed-only-page 页面`）：列出的一类里，只把列出的页面中「没有机器人写入记录」
+    的历史行按当前规则重算一次并补记录。
     """
     now = now or datetime.now(CST)
     start = event_start or EVENT_START
@@ -456,7 +457,7 @@ def run_once(site, target: str = TARGET_DEFAULT, write: bool = False,
     recorded = state.get(RESCORED_KEY) or {}
     if isinstance(recorded, dict):
         scoreboard_text, rescored, recorded, unrecorded = rescore_scoreboard(
-            scoreboard_text, rescore_want(site), recorded, seed_rescore)
+            scoreboard_text, rescore_want(site), recorded, seed_rescore, seed_pages)
         if rescored:
             pywikibot.output(f"按当前规则重算 {rescored} 行（只动机器人自己写的行）")
         if unrecorded:
@@ -500,7 +501,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--preset", default="vj2027", help="计分规则（目前只有 vj2027）")
     parser.add_argument("--seed-rescore", action="append", default=[], metavar="类别",
                         help="一次性维护：把该类别里没有机器人写入记录的历史行也按当前规则"
-                             "重算并补记录（可重复）。日常定时任务不要带")
+                             "重算并补记录（可重复，需配 --seed-only-page）")
+    parser.add_argument("--seed-only-page", action="append", default=[], metavar="页面",
+                        help="配合 --seed-rescore：只重算这些页面（页面标题，可重复）。"
+                             "不给就整类放开——会把评委手工加的行也重算，慎用")
     args = parser.parse_args(argv)
 
     if args.write and args.dry_run:
@@ -517,7 +521,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
              state_path=Path(args.state), edit_limit=args.limit,
              event_start=parse_time(args.event_start), event_end=parse_time(args.event_end),
              refresh=args.refresh, ignore_window=args.ignore_window,
-             preset_name=args.preset, seed_rescore=args.seed_rescore)
+             preset_name=args.preset, seed_rescore=args.seed_rescore,
+             seed_pages=args.seed_only_page)
 
 
 if __name__ == "__main__":

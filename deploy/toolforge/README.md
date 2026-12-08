@@ -1122,13 +1122,15 @@ python bots/vocaloid_collection_translations.py --write
   下一轮会重新算出来并记下。`特刊` 就这么处理：程序默认 20，主持人复核改成别的值之后
   机器人不再覆盖。
 * **一次性补记录**：规则改了口径、而历史行还没有记录时（例如 2026-12-08 修正大家族模板
-  计分基数那次的 11 行），手动跑一轮加 `--seed-rescore 创建大家族模板`——它把该类别里
-  「没有记录」的行也按当前规则重算并补上记录。日常定时任务**不要**带这个开关，
-  否则会把评委手工加的行一起重算。
+  计分基数那次的 11 行），手动跑一轮加 `--seed-rescore 类别 --seed-only-page 页面`——
+  它把该类别里「没有记录」的那几个页面按当前规则重算并补上记录。**一定要给
+  `--seed-only-page`**：整类放开会把评委手工加的行一起重算（试跑时 `Una-Chance!` 的两行就被
+  改掉了）。日常定时任务两个参数都不带。
 
   ```bash
   toolforge jobs run mobilization-seed --image python3.13 --wait \
-    --command "./Vocawiki-Bots/deploy/toolforge/run-mobilization-tally.sh --seed-rescore 创建大家族模板"
+    --command "./Vocawiki-Bots/deploy/toolforge/run-mobilization-tally.sh \
+      --seed-rescore 创建P主/歌姬/引擎条目 --seed-only-page EasyPop"
   ```
 * **时间窗口写在脚本里**：Toolforge 的 cron 不能指定开始日期，所以 job 现在就可以载入，
   12-01 之前每小时空跑一次（日志写一句「活动还没开始」）。

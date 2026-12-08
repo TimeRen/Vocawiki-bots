@@ -307,10 +307,13 @@ def ranking_points(title: str) -> float:
 
 
 def template_points(link_count: int) -> Optional[float]:
-    """大家族模板：每 10 个链接 1 分（按比例给分，2 个链接 = 0.20）；不足 2 个链接不计分。"""
-    if link_count < TEMPLATE_MIN_LINKS:
-        return None
-    return adjust(link_count / TEMPLATE_LINKS_PER_POINT)
+    """大家族模板的分值：**列举出来的链接数** / 10（规则「每10个链接（至歌曲条目和专辑）计1分」）。
+
+    门槛（「至少有2个指向不同歌曲/P主条目的**蓝链**」）由调用方用蓝链数单独判断，
+    不在这里做——蓝链只当门槛，基数按列举的链接数算，否则作品还没建条目时分会严重偏低
+    （`Template:Sun Fuji` 15 首只有 2 个蓝链，曾被算成 0.20）。
+    """
+    return adjust(max(0, link_count) / TEMPLATE_LINKS_PER_POINT)
 
 
 def article_points(effective_bytes: int) -> float:
@@ -530,25 +533,40 @@ def _is_article_title(site, title: str) -> bool:
     return link.namespace.id == 0
 
 
-def article_links_in_template(page: Page) -> List[str]:
-    """模板里的条目链接（展开模板后取 ns0、且**确实是蓝链**的去重标题）。
+def _subject_titles(page: Page) -> set:
+    """模板自身标题（`Template:Sun Fuji` → `Sun Fuji`）：导航框标题那个链接不是作品。"""
+    title = (page.title() or "").strip()
+    name = title.split(":", 1)[1] if ":" in title else title
+    return {name.strip(), ":" + name.strip()}
+
+
+def article_links_in_template(page: Page) -> tuple:
+    """模板里的条目链接：返回 `(全部链接, 蓝链)`，两个都是去重的 ns0 标题。
+
+    * **全部链接**用来算分（规则「每10个链接（至歌曲条目和专辑）计1分」）——
+      列举出来就算，哪怕条目还没建；
+    * **蓝链**只用来判断门槛（规则「至少有2个指向不同歌曲/P主条目的蓝链」）。
+
+    模板自身标题那个链接（`<模板名>` / `:<模板名>`，导航框标题指向 P主 自己）两边都排除：
+    它不是作品，`Template:Sun Fuji` 的 15 首歌里就不该把 `Sun Fuji` 自己算进去。
 
     蓝链是一次批量查的（`site.preloadpages`，每批 50 个）：`Template:IA` 那种有 500 多个
     链接，逐个 `exists()` 要 6 分钟（2026-11-21 实测），批量后几秒。
     """
     site = get_site() or page.site()
+    subject = _subject_titles(page)
     titles: List[str] = []
     seen = set()
     for title in get_links_in_template(page):
         title = (title or "").strip()
-        if not title or title in seen:
+        if not title or title in seen or title in subject:
             continue
         seen.add(title)
         if not _is_article_title(site, title):
             continue
         titles.append(title)
     if not titles:
-        return []
+        return [], []
     targets = [Page(site, title) for title in titles]
     try:
         # 消费生成器即可：`preloadpages` 会把存在性写回这些 Page 对象（每批 50 个）
@@ -556,15 +574,15 @@ def article_links_in_template(page: Page) -> List[str]:
             pass
     except Exception as exc:                         # noqa: BLE001  批量查询失败就别硬算
         pywikibot.warning(f"{page.title()}：批量核对链接失败（{exc}）")
-        return []
-    result = []
+        return titles, []
+    blue = []
     for target in targets:
         try:
             if target.namespace().id == 0 and target.exists():
-                result.append(target.title())
+                blue.append(target.title())
         except Exception as exc:                     # noqa: BLE001
             pywikibot.warning(f"{page.title()}：核对链接 {target.title()} 失败（{exc}）")
-    return result
+    return titles, blue
 
 
 def is_navbox_template(page) -> bool:
@@ -588,19 +606,38 @@ def is_navbox_template(page) -> bool:
     return False
 
 
-def vj_create_producer_template(contribution, links: Optional[Sequence[str]] = None) -> Optional[str]:
-    """创建大家族模板：每 10 个链接 1 分（`links` 可注入，便于单测）。"""
+def template_creation_points(page: Page):
+    """大家族模板的分数：返回 `(分数, None)`；不达门槛（蓝链不足 2 个）时返回 None。
+
+    门槛与基数分开算：蓝链只用来判断「至少有2个指向不同歌曲/P主条目的蓝链」，
+    分值按**列举出来的链接数** / 10（规则页 §大家族模板）。
+    """
+    links, blue = article_links_in_template(page)
+    if len(blue) < TEMPLATE_MIN_LINKS:
+        pywikibot.info(f"{page.title()}：只有 {len(blue)} 个蓝链，未达 {TEMPLATE_MIN_LINKS} 个门槛")
+        return None
+    return template_points(len(links)), None
+
+
+def vj_create_producer_template(contribution, links: Optional[Sequence[str]] = None,
+                                blue: Optional[Sequence[str]] = None) -> Optional[str]:
+    """创建大家族模板：列举链接数 / 10，至少 2 个**蓝链**（`links` / `blue` 可注入，便于单测）。
+
+    基数是「列举出来的链接」而不是「蓝链」：作品还没建条目时也要按列出来的算，
+    不然 `Template:Sun Fuji`（15 首歌、只有 2 个蓝链）只会记 0.20 分。
+    """
     if not contribution_filter(contribution, ns=10):
         return None
     page: Page = contribution["page"]
     if not is_navbox_template(page):
         return None
-    if links is None:
-        links = article_links_in_template(page)
-    points = template_points(len(links))
-    if points is None:
+    if links is None or blue is None:
+        found_links, found_blue = article_links_in_template(page)
+        links = found_links if links is None else links
+        blue = found_blue if blue is None else blue
+    if len(blue) < TEMPLATE_MIN_LINKS:
         return None
-    return scored_line(page.title(), points)
+    return scored_line(page.title(), template_points(len(links)))
 
 
 def vj_create_producer(contribution, text: Optional[str] = None) -> Optional[str]:
@@ -801,6 +838,7 @@ Preset = Dict[str, Callable[..., Optional[str]]]
 TRANSLATION_SCORE_CATEGORY = "歌词翻译"
 RANKING_SCORE_CATEGORY = "创建榜单"
 ARTICLE_SCORE_CATEGORY = "创建P主/歌姬/引擎条目"
+TEMPLATE_SCORE_CATEGORY = "创建大家族模板"
 
 # 排行榜的固定列（顺序即规则页的顺序；页面里多出来的类别会追加在后面）
 CATEGORY_ORDER = (
@@ -808,7 +846,7 @@ CATEGORY_ORDER = (
     TRANSLATION_SCORE_CATEGORY,
     "歌词注音",
     RANKING_SCORE_CATEGORY,
-    "创建大家族模板",
+    TEMPLATE_SCORE_CATEGORY,
     ARTICLE_SCORE_CATEGORY,
     "内容扩充",
 )
@@ -818,7 +856,7 @@ VJ_2027_WINTER: Preset = {
     TRANSLATION_SCORE_CATEGORY: vj_translate,
     "歌词注音": vj_furigana,
     RANKING_SCORE_CATEGORY: vj_create_ranking,
-    "创建大家族模板": vj_create_producer_template,
+    TEMPLATE_SCORE_CATEGORY: vj_create_producer_template,
     ARTICLE_SCORE_CATEGORY: vj_create_producer,
     "内容扩充": vj_expand_article,
 }

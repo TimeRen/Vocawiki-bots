@@ -26,11 +26,13 @@ from pywikibot.exceptions import EditConflictError
 
 from bots.mobilization_tally.presets import (ARTICLE_SCORE_CATEGORY,
                                              RANKING_SCORE_CATEGORY,
+                                             TEMPLATE_SCORE_CATEGORY,
                                              TRANSLATION_KEYWORDS,
                                              TRANSLATION_SCORE_CATEGORY,
                                              article_creation_points, get_preset,
                                              is_imported_creation, ranking_points,
-                                             scored_line, translation_annotators,
+                                             scored_line, template_creation_points,
+                                             translation_annotators,
                                              translation_points, _translated_bytes)
 from bots.mobilization_tally.update_scoreboard import (add_score_lines, category_titles,
                                                        collect_scores, drop_known_additions,
@@ -278,14 +280,17 @@ def backfill_translation_lines(credits: Dict[str, dict], scoreboard_text: str
 
 
 def rescore_want(site):
-    """`rescore_scoreboard` 用的回调：按当前规则算「创建榜单」「创建P主…」的分值。
+    """`rescore_scoreboard` 用的回调：按当前规则算「创建榜单」「创建大家族模板」「创建P主…」。
 
-    榜单看标题表（不联网）；P主条目看创建那一版（记录里有 revid 就用它，否则用页面
-    第一版）。其它类别不重算——创建歌曲 1.5 分、注音 0.2 分是常数。
+    榜单看标题表（不联网）；大家族模板要展开模板、查一次链接存在性；P主条目看进入
+    主命名空间那一版（`creation_revision`）。其它类别不重算——创建歌曲 1.5 分、
+    注音 0.2 分是常数。
     """
     def want(category: str, title: str, record: Optional[dict]):
         if category == RANKING_SCORE_CATEGORY:
             return ranking_points(title), None
+        if category == TEMPLATE_SCORE_CATEGORY:
+            return template_creation_points(Page(site, title))
         if category == ARTICLE_SCORE_CATEGORY:
             # 「创建」按进入主命名空间那一版算（草稿转正的页面用移动那一版）
             return article_creation_points(Page(site, title))
@@ -354,8 +359,13 @@ def run_once(site, target: str = TARGET_DEFAULT, write: bool = False,
              event_start: Optional[datetime] = None,
              event_end: Optional[datetime] = None,
              refresh: bool = False, ignore_window: bool = False,
-             preset_name: str = "vj2027", now: Optional[datetime] = None) -> int:
-    """跑一轮。返回本轮新增的计分行数。"""
+             preset_name: str = "vj2027", now: Optional[datetime] = None,
+             seed_rescore: Sequence[str] = ()) -> int:
+    """跑一轮。返回本轮新增的计分行数。
+
+    `seed_rescore` 是一次性维护开关（命令行 `--seed-rescore 类别`）：列出的一类里
+    连「没有机器人写入记录」的历史行也按当前规则重算一次并补记录。
+    """
     now = now or datetime.now(CST)
     start = event_start or EVENT_START
     end = event_end or EVENT_END
@@ -429,7 +439,7 @@ def run_once(site, target: str = TARGET_DEFAULT, write: bool = False,
     recorded = state.get(RESCORED_KEY) or {}
     if isinstance(recorded, dict):
         scoreboard_text, rescored, recorded, unrecorded = rescore_scoreboard(
-            scoreboard_text, rescore_want(site), recorded)
+            scoreboard_text, rescore_want(site), recorded, seed_rescore)
         if rescored:
             pywikibot.output(f"按当前规则重算 {rescored} 行（只动机器人自己写的行）")
         if unrecorded:
@@ -471,6 +481,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--ignore-window", action="store_true",
                         help="不看活动时间窗口，抓到的编辑全算（预演用）")
     parser.add_argument("--preset", default="vj2027", help="计分规则（目前只有 vj2027）")
+    parser.add_argument("--seed-rescore", action="append", default=[], metavar="类别",
+                        help="一次性维护：把该类别里没有机器人写入记录的历史行也按当前规则"
+                             "重算并补记录（可重复）。日常定时任务不要带")
     args = parser.parse_args(argv)
 
     if args.write and args.dry_run:
@@ -487,7 +500,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
              state_path=Path(args.state), edit_limit=args.limit,
              event_start=parse_time(args.event_start), event_end=parse_time(args.event_end),
              refresh=args.refresh, ignore_window=args.ignore_window,
-             preset_name=args.preset)
+             preset_name=args.preset, seed_rescore=args.seed_rescore)
 
 
 if __name__ == "__main__":

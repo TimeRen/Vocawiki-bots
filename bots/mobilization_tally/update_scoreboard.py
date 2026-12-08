@@ -12,6 +12,7 @@ import wikitextparser as wtp
 
 from bots.mobilization_tally.presets import (ARTICLE_SCORE_CATEGORY, CATEGORY_ORDER,
                                              RANKING_SCORE_CATEGORY,
+                                             TEMPLATE_SCORE_CATEGORY,
                                              TRANSLATION_SCORE_CATEGORY)
 from bots.mobilization_tally.utils import adjust, format_points, username_to_section_title
 
@@ -40,7 +41,8 @@ CREATION_CATEGORY_PREFIX = "创建"
 # 分数记在页面上写明的译者名下的类别（见 `presets.translation_annotators`）
 TRANSLATION_CATEGORY = TRANSLATION_SCORE_CATEGORY
 # 分值会随规则变动的类别：每轮按当前规则重算（评委改过的行不动）
-RESCORE_CATEGORIES = (RANKING_SCORE_CATEGORY, ARTICLE_SCORE_CATEGORY)
+RESCORE_CATEGORIES = (RANKING_SCORE_CATEGORY, ARTICLE_SCORE_CATEGORY,
+                      TEMPLATE_SCORE_CATEGORY)
 
 
 # ---------------------------------------------------------------- 用户名 / 节
@@ -506,7 +508,7 @@ def _drop_empty_category(lines: List[str], user: str) -> None:
     del lines[head:tail]
 
 
-def rescore_lines(lines: List[str], want, recorded=None):
+def rescore_lines(lines: List[str], want, recorded=None, seed_categories=()):
     """按当前规则重算 `RESCORE_CATEGORIES` 里**机器人自己写的**行。
 
     `want(类别, 页面, 记录) -> (分数, revid) | None` 由调用方给（可能联网）。
@@ -519,12 +521,17 @@ def rescore_lines(lines: List[str], want, recorded=None):
     * 还没有记录 → 来路不明（多半是评委手工加/改的）→ **也不动**，
       只在日志里报个数，提示「要重算就删掉那一行」。
 
+    `seed_categories` 是一次性维护用的例外（命令行 `--seed-rescore 类别`）：列出的一类里
+    连「没有记录」的行也按当前规则重算并补上记录，用来把历史遗留的错值纠正一次。
+    日常运行不会带它，所以评委改过的行仍然受保护。
+
     规则不变时重算出来的值与现值相同，所以每轮跑一遍不会产生编辑；规则变了也只影响
     机器人自己写的那部分，评委的分值永远优先（2026-12-06 用户要求）。
 
     返回 `(改动行数, 新记录, 没有记录的行数)`。
     """
     recorded = {name: dict(items) for name, items in (recorded or {}).items()}
+    seed = set(seed_categories or ())
     changes = 0
     unrecorded = 0
     for user in _usernames(lines):
@@ -546,9 +553,10 @@ def rescore_lines(lines: List[str], want, recorded=None):
             current = _line_score(lines[index])
             record = recorded.get(category, {}).get(title)
             if record is None:
-                unrecorded += 1
-                continue
-            if abs(record.get("points", 0.0) - current) > 1e-9:
+                if category not in seed:
+                    unrecorded += 1
+                    continue
+            elif abs(record.get("points", 0.0) - current) > 1e-9:
                 continue                        # 评委改过这一行，别碰
             result = want(category, title, record)
             if result is None:
@@ -738,10 +746,10 @@ def category_titles(text: str, category: str) -> List[str]:
     return titles
 
 
-def rescore_scoreboard(text: str, want, recorded=None):
+def rescore_scoreboard(text: str, want, recorded=None, seed_categories=()):
     """`rescore_lines` 的整页版本，返回 `(新文本, 改动行数, 新记录, 没有记录的行数)`。"""
     lines = (text or "").split("\n")
-    changes, recorded, unrecorded = rescore_lines(lines, want, recorded)
+    changes, recorded, unrecorded = rescore_lines(lines, want, recorded, seed_categories)
     if not changes:
         return text, 0, recorded, unrecorded
     return tighten_layout("\n".join(lines)), changes, recorded, unrecorded

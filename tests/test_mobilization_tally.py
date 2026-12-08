@@ -92,11 +92,12 @@ class ScoreMathTest(TestCase):
                          "特刊默认 20，主持人复核后可以改小，机器人不覆盖")
 
     def test_template_counts_ten_links_per_point(self):
-        self.assertIsNone(pr.template_points(0))
-        self.assertIsNone(pr.template_points(1), "规则要求至少 2 个蓝链")
+        self.assertEqual(0.0, pr.template_points(0))
+        self.assertEqual(0.1, pr.template_points(1))
         self.assertEqual(0.2, pr.template_points(2))
         self.assertEqual(1.0, pr.template_points(10))
         self.assertEqual(2.5, pr.template_points(25))
+        self.assertEqual(4.2, pr.template_points(42))
 
     def test_article_divides_by_200(self):
         self.assertEqual(2.0, pr.article_points(400))
@@ -561,6 +562,50 @@ class RescoreTest(TestCase):
         self.assertIn("#[[某歌]]（+9.00）", text)
 
 
+class SeedRescoreTest(TestCase):
+    """`--seed-rescore 类别`：只把**指定类别**里没记录的历史行重算并补记录。"""
+
+    SCOREBOARD = """== -{[[U:甲|甲]]}- ==
+=== 创建大家族模板 ===
+#[[Template:Sun Fuji]]（+0.20）
+#[[Template:FuyuP]]（+0.80）
+
+=== 创建榜单 ===
+#[[周刊虚拟歌手外语排行榜112]]（+20.00）
+"""
+
+    @staticmethod
+    def want(category, title, record):
+        if category == pr.TEMPLATE_SCORE_CATEGORY:
+            return (1.5 if "Sun" in title else 4.2, None)
+        if category == pr.RANKING_SCORE_CATEGORY:
+            return pr.ranking_points(title), None
+        return None
+
+    def test_named_category_is_seeded(self):
+        text, changes, recorded, unrecorded = us.rescore_scoreboard(
+            self.SCOREBOARD, self.want, seed_categories=[pr.TEMPLATE_SCORE_CATEGORY])
+        self.assertIn("#[[Template:Sun Fuji]]（+1.50）", text)
+        self.assertIn("#[[Template:FuyuP]]（+4.20）", text)
+        self.assertEqual(2, changes)
+        self.assertEqual({"points": 1.5, "revid": None},
+                         recorded[pr.TEMPLATE_SCORE_CATEGORY]["Template:Sun Fuji"])
+        self.assertEqual(1, unrecorded, "没被 seed 的类别照旧只报数")
+
+    def test_other_categories_stay_untouched(self):
+        text, _, _, unrecorded = us.rescore_scoreboard(
+            self.SCOREBOARD, self.want, seed_categories=[pr.TEMPLATE_SCORE_CATEGORY])
+        self.assertIn("#[[周刊虚拟歌手外语排行榜112]]（+20.00）", text)
+        self.assertEqual(1, unrecorded)
+
+    def test_second_run_needs_no_seed(self):
+        once, _, recorded, _ = us.rescore_scoreboard(
+            self.SCOREBOARD, self.want, seed_categories=[pr.TEMPLATE_SCORE_CATEGORY])
+        twice, changes, _, _ = us.rescore_scoreboard(once, self.want, recorded)
+        self.assertEqual(0, changes)
+        self.assertEqual(once, twice)
+
+
 class LyricsTransclusionTest(TestCase):
     """歌词放在独立模板里（`{{歌词:曲名}}`）也算歌曲——2026-12-02 反馈的
     `爱的赋格曲/根気P` 就是这样，那些页面正文里没有内联 `{{LyricsKai}}`。"""
@@ -810,12 +855,32 @@ class RankingRuleTest(TestCase):
 
 
 class ProducerTemplateRuleTest(TestCase):
+    """大家族模板：门槛看蓝链（≥2），分值按**列举出来的链接数** / 10。"""
+
     def test_links_divide_by_ten(self):
         page = FakePage("Template:某P", "", ["P主模板"])
         contribution = _contribution(page, ns=10)
         self.assertEqual("[[Template:某P]]（+1.50）",
-                         pr.vj_create_producer_template(contribution,
-                                                        links=[f"页面{i}" for i in range(15)]))
+                         pr.vj_create_producer_template(
+                             contribution,
+                             links=[f"页面{i}" for i in range(15)],
+                             blue=["页面0", "页面1"]))
+
+    def test_red_links_still_count_when_two_are_blue(self):
+        """`Template:Sun Fuji` 的回归：15 首歌只有 2 个蓝链 → 1.50，不是 0.20。"""
+        page = FakePage("Template:Sun Fuji", "", ["P主模板"])
+        links = [f"歌{i}" for i in range(15)]
+        self.assertEqual("[[Template:Sun Fuji]]（+1.50）",
+                         pr.vj_create_producer_template(
+                             _contribution(page, ns=10), links=links, blue=links[:2]))
+
+    def test_fewer_than_two_blue_links_is_not_scored(self):
+        page = FakePage("Template:某P", "", ["P主模板"])
+        links = [f"歌{i}" for i in range(20)]
+        self.assertIsNone(pr.vj_create_producer_template(
+            _contribution(page, ns=10), links=links, blue=links[:1]))
+        self.assertIsNone(pr.vj_create_producer_template(
+            _contribution(page, ns=10), links=links, blue=[]))
 
     def test_vocalist_template_categories_are_navboxes(self):
         """歌姬模板挂在 `Category:<歌姬>模板`，父分类是 `虚拟歌手模板`。"""
@@ -835,15 +900,52 @@ class ProducerTemplateRuleTest(TestCase):
              mock.patch.object(pr, "Page", return_value=category):
             self.assertFalse(pr.is_navbox_template(page))
 
-    def test_single_link_is_ignored(self):
-        page = FakePage("Template:某P", "", ["P主模板"])
-        self.assertIsNone(pr.vj_create_producer_template(_contribution(page, ns=10),
-                                                        links=["某一首歌"]))
-
     def test_other_templates_are_ignored(self):
         page = FakePage("Template:某", "", ["杂项模板"])
-        self.assertIsNone(pr.vj_create_producer_template(_contribution(page, ns=10),
-                                                        links=["a"] * 20))
+        self.assertIsNone(pr.vj_create_producer_template(
+            _contribution(page, ns=10), links=["a"] * 20, blue=["a", "b"]))
+
+
+class TemplateLinksTest(TestCase):
+    """`article_links_in_template`：全部链接给分值，蓝链给门槛，模板自身标题两边都排除。"""
+
+    def _links(self, titles, existing):
+        page = FakePage("Template:Sun Fuji", "", ["P主模板"])
+        page.exists = lambda: True
+        site = mock.Mock()
+
+        def preloadpages(targets, groupsize=50, content=False):
+            for target in targets:
+                target.exists = lambda t=target: t._title in existing
+                target.namespace = lambda: mock.Mock(id=0)
+            return iter([])
+
+        site.preloadpages = preloadpages
+
+        def make_page(site_, title):
+            p = FakePage(title)
+            p.exists = lambda: title in existing
+            p.namespace = lambda: mock.Mock(id=0)
+            return p
+
+        with mock.patch.object(pr, "get_site", return_value=site), \
+             mock.patch.object(pr, "get_links_in_template", return_value=titles), \
+             mock.patch.object(pr, "_is_article_title",
+                               side_effect=lambda _, t: not t.startswith("Template:")), \
+             mock.patch.object(pr, "Page", side_effect=make_page):
+            return pr.article_links_in_template(page)
+
+    def test_all_links_and_blue_links_are_reported_separately(self):
+        links, blue = self._links(["Sun Fuji", ":Sun Fuji", "Yamyi", "附身(Sun Fuji)",
+                                   "空謝り", "食罪"], ["Yamyi", "附身(Sun Fuji)"])
+        self.assertEqual(["Yamyi", "附身(Sun Fuji)", "空謝り", "食罪"], links)
+        self.assertEqual(["Yamyi", "附身(Sun Fuji)"], blue)
+
+    def test_namespace_and_duplicate_links_are_dropped(self):
+        links, blue = self._links(["Template:Sun Fuji", "Yamyi", "Yamyi"],
+                                  ["Yamyi"])
+        self.assertEqual(["Yamyi"], links)
+        self.assertEqual(["Yamyi"], blue)
 
 
 class ProducerArticleRuleTest(TestCase):

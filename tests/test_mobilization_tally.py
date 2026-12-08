@@ -238,9 +238,10 @@ class ProducerCreationRevisionTest(TestCase):
         pr.reset_creation_revisions()
 
     @staticmethod
-    def _page(title, text, revisions):
+    def _page(title, text, revisions, oldest=None):
         page = FakePage(title, text, ["P主"])
         page.revisions = lambda **kwargs: iter(revisions)
+        page.oldest_revision = oldest or revisions[0]
         return page
 
     @staticmethod
@@ -262,19 +263,21 @@ class ProducerCreationRevisionTest(TestCase):
             self.assertEqual((220.35, 2), pr.article_creation_points(page))
 
     def test_direct_creation_uses_the_first_revision(self):
-        page = self._page("Kurage", "x" * 400, [{"revid": 5, "comment": "创建页面…"}])
-        with mock.patch.object(pr, "oldest_revision", return_value=("x" * 400, 5)):
-            text, revid = pr.creation_revision(page)
+        page = self._page("Kurage", "x" * 400, [{"revid": 5, "comment": "创建页面…"}],
+                          oldest={"revid": 5, "timestamp": "2026-12-06T06:23:30Z",
+                                  "slots": {"main": {"content": "x" * 400}}})
+        text, revid = pr.creation_revision(page)
         self.assertEqual((400, 5), (len(text), revid))
+        self.assertEqual(("2026-12-06T06:23:30Z", 5), pr.creation_timestamp(page))
 
     def test_rename_inside_main_namespace_is_not_a_creation(self):
         """主命名空间之间的改名（不是从 User: 移过来）不算「创建」。"""
         page = self._page("某P", "x" * 400, [
             {"revid": 1, "comment": "创建页面…"},
             {"revid": 2, "comment": "甲移动页面[[旧名字]]至[[某P]]：改名"},
-        ])
-        with mock.patch.object(pr, "oldest_revision", return_value=("x" * 400, 1)):
-            text, revid = pr.creation_revision(page)
+        ], oldest={"revid": 1, "timestamp": "2026-12-02T03:00:00Z",
+                   "slots": {"main": {"content": "x" * 400}}})
+        text, revid = pr.creation_revision(page)
         self.assertEqual((400, 1), (len(text), revid))
 
     def test_last_promotion_wins(self):

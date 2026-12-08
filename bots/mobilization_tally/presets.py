@@ -769,14 +769,31 @@ def _scan_creation(page: Page) -> None:
                 revision = item                # 取**最后一次**转正：中间可能手滑过好几回
     except Exception as exc:                     # noqa: BLE001  读不到历史就退回第一版
         pywikibot.warning(f"{page.title()}：扫历史找「转正」版本失败（{exc}）")
-    if revision is None:
-        text, revid = oldest_revision(page)
-        _CREATION_REVISIONS[title] = (text, revid)
-        _CREATION_TIMES[title] = (None, revid)
+    if revision is not None:
+        revid = revision.get("revid")
+        _CREATION_REVISIONS[title] = (revision_text(page, revid), revid)
+        _CREATION_TIMES[title] = (revision.get("timestamp"), revid)
         return
-    revid = revision.get("revid")
-    _CREATION_REVISIONS[title] = (revision_text(page, revid), revid)
-    _CREATION_TIMES[title] = (revision.get("timestamp"), revid)
+    # 一开始就建在主命名空间：用第一版，时间戳也要（「算不算活动期内建的」要看它）
+    try:
+        revision = page.oldest_revision
+    except Exception as exc:                     # noqa: BLE001
+        pywikibot.warning(f"{page.title()}：读最早版本失败（{exc}）")
+        revision = None
+    if not revision:
+        _CREATION_REVISIONS[title] = (None, None)
+        _CREATION_TIMES[title] = (None, None)
+        return
+    revid = revision.get("revid") if hasattr(revision, "get") else None
+    try:
+        text = _revision_text(revision)
+    except (KeyError, TypeError):
+        text = revision_text(page, revid)
+    _CREATION_REVISIONS[title] = (text, revid)
+    if hasattr(revision, "get"):
+        _CREATION_TIMES[title] = (revision.get("timestamp"), revid)
+    else:
+        _CREATION_TIMES[title] = (None, revid)
 
 
 def creation_revision(page: Page):

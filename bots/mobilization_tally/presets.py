@@ -541,40 +541,45 @@ def _subject_titles(page: Page) -> set:
 
 
 def article_links_in_template(page: Page) -> tuple:
-    """模板里的条目链接：返回 `(全部链接, 蓝链)`，两个都是去重的 ns0 标题。
+    """模板里的条目链接：返回 `(列举的链接, 蓝链)`，两个都是去重的 ns0 标题。
 
-    * **全部链接**用来算分（规则「每10个链接（至歌曲条目和专辑）计1分」）——
-      列举出来就算，哪怕条目还没建；
+    * **列举的链接**用来算分（规则「每10个链接（至歌曲条目和专辑）计1分」）——
+      列举出来就算，哪怕条目还没建；模板自身标题那个链接（`<模板名>` / `:<模板名>`，
+      导航框标题指向 P主 自己）不算作品，排除。
     * **蓝链**只用来判断门槛（规则「至少有2个指向不同歌曲/P主条目的蓝链」）。
-
-    模板自身标题那个链接（`<模板名>` / `:<模板名>`，导航框标题指向 P主 自己）两边都排除：
-    它不是作品，`Template:Sun Fuji` 的 15 首歌里就不该把 `Sun Fuji` 自己算进去。
+      门槛按字面算：导航框标题指向的是 P主 条目，它也是蓝链就计入（`Template:Kono`
+      只有 `月降夜` 一个作品蓝链，加上自身的 `Kono` 才够 2 个）。
 
     蓝链是一次批量查的（`site.preloadpages`，每批 50 个）：`Template:IA` 那种有 500 多个
     链接，逐个 `exists()` 要 6 分钟（2026-11-21 实测），批量后几秒。
     """
     site = get_site() or page.site()
     subject = _subject_titles(page)
-    titles: List[str] = []
+    links: List[str] = []
+    subject_links: List[str] = []
     seen = set()
     for title in get_links_in_template(page):
         title = (title or "").strip()
-        if not title or title in seen or title in subject:
+        if not title or title in seen:
             continue
         seen.add(title)
         if not _is_article_title(site, title):
             continue
-        titles.append(title)
-    if not titles:
+        if title in subject:
+            subject_links.append(title)
+            continue
+        links.append(title)
+    candidates = links + subject_links
+    if not candidates:
         return [], []
-    targets = [Page(site, title) for title in titles]
+    targets = [Page(site, title) for title in candidates]
     try:
         # 消费生成器即可：`preloadpages` 会把存在性写回这些 Page 对象（每批 50 个）
         for _ in site.preloadpages(targets, groupsize=50, content=False):
             pass
     except Exception as exc:                         # noqa: BLE001  批量查询失败就别硬算
         pywikibot.warning(f"{page.title()}：批量核对链接失败（{exc}）")
-        return titles, []
+        return links, []
     blue = []
     for target in targets:
         try:
@@ -582,7 +587,7 @@ def article_links_in_template(page: Page) -> tuple:
                 blue.append(target.title())
         except Exception as exc:                     # noqa: BLE001
             pywikibot.warning(f"{page.title()}：核对链接 {target.title()} 失败（{exc}）")
-    return titles, blue
+    return links, blue
 
 
 def is_navbox_template(page) -> bool:

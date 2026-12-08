@@ -907,7 +907,7 @@ class ProducerTemplateRuleTest(TestCase):
 
 
 class TemplateLinksTest(TestCase):
-    """`article_links_in_template`：全部链接给分值，蓝链给门槛，模板自身标题两边都排除。"""
+    """`article_links_in_template`：列举的链接给分值（排除模板自身标题），蓝链给门槛。"""
 
     def _links(self, titles, existing):
         page = FakePage("Template:Sun Fuji", "", ["P主模板"])
@@ -935,11 +935,13 @@ class TemplateLinksTest(TestCase):
              mock.patch.object(pr, "Page", side_effect=make_page):
             return pr.article_links_in_template(page)
 
-    def test_all_links_and_blue_links_are_reported_separately(self):
+    def test_listed_links_exclude_the_subject_but_blue_links_keep_it(self):
         links, blue = self._links(["Sun Fuji", ":Sun Fuji", "Yamyi", "附身(Sun Fuji)",
-                                   "空謝り", "食罪"], ["Yamyi", "附身(Sun Fuji)"])
+                                   "空謝り", "食罪"],
+                                  ["Sun Fuji", "Yamyi", "附身(Sun Fuji)"])
         self.assertEqual(["Yamyi", "附身(Sun Fuji)", "空謝り", "食罪"], links)
-        self.assertEqual(["Yamyi", "附身(Sun Fuji)"], blue)
+        self.assertEqual(["Yamyi", "附身(Sun Fuji)", "Sun Fuji"], blue,
+                         "门槛按字面：导航框标题指向的 P主 条目也是蓝链")
 
     def test_namespace_and_duplicate_links_are_dropped(self):
         links, blue = self._links(["Template:Sun Fuji", "Yamyi", "Yamyi"],

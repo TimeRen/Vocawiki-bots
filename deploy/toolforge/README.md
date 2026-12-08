@@ -595,10 +595,13 @@ cat ~/lyrics.out
 上那个导航框）。`jobs.yaml` 里的 `contributions` 每小时 :53（UTC）跑一次：
 
 ```bash
-toolforge jobs run contributions --image python3.13 --wait \
+toolforge jobs run contributions-check --image python3.13 --wait \
   --command "./Vocawiki-bots/deploy/toolforge/run-contributions.sh --dry-run"
-cat ~/contributions.out
+cat ~/contributions-check.out     # 一次性 job 的日志按 job 名另存
 ```
+
+`contributions` 这个名字被定时任务占着，一次性 job 要另起一个（如 `contributions-check`），
+否则 `toolforge jobs run` 会报 `A job with the name contributions already exists`。
 
 规则：
 

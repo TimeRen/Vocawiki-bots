@@ -3,8 +3,9 @@
 #   * 「Vocawiki时期」补上这个账号新建的歌曲条目，重定向换成目标页、榜单页与消歧义页去掉；
 #   * 「vocaloid职人模板」「歌姬模板」补上新建的主模板，子模板（Template:IA/2026 这类）不列。
 #
-#   toolforge jobs run contributions --image python3.13 --wait \
+#   toolforge jobs run contributions-check --image python3.13 --wait \
 #     --command "./Vocawiki-bots/deploy/toolforge/run-contributions.sh --dry-run"
+#   （`contributions` 被定时任务占着，一次性 job 要换个名字）
 source "$(dirname "$0")/common.sh"
 
 write=(--write)

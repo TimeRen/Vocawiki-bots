@@ -30,8 +30,8 @@
   mem: 512Mi
   emails: onfailure
 
-# 每小时维护贡献页 [[User:人间百态/贡献]]：补新条目、去掉重定向 / 消歧义页，
-# 歌姬模板只留主模板（不列 Template:IA/2026 这类子模板）。
+# 每小时维护贡献页 [[User:人间百态/贡献]]：补新条目、去掉重定向 / 榜单 / 消歧义页，
+# 职人模板（P主模板）与歌姬模板整组重新编号，只留主模板（不列 Template:IA/2026 这类子模板）。
 # 与 hourly（:17）、GitHub Actions（:47）错开。
 - name: contributions
   image: python3.13

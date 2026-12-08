@@ -38,6 +38,11 @@ PAGE = """{{Navbox
   }}
          |group2 = 列表
          |list2  = {{links|n=4|传说曲}}
+         |group4 = vocaloid职人模板
+         |list4  = {{Navbox subgroup
+                   |group1 = 1-2
+                   |list1  = {{tl|甲职}}{{w}}{{tl|乙职}}
+     }}
          |group5 = 歌姬模板
          |list5  = {{tl|甲姬}}{{w}}{{tl|乙姬}}
 }}
@@ -122,6 +127,27 @@ class IsDisambiguationTest(TestCase):
             ["Category:2022年投稿至YouTube的歌曲"], ["Template:VOCALOID Songbox"]))
 
 
+class IsRankingTest(TestCase):
+    """榜单页（周刊UTAU排行榜63…）也是用条目创建工具建的，不能当歌曲。"""
+
+    def test_category_from_the_ranking_tree(self):
+        self.assertTrue(navbox.is_ranking(
+            ["Category:周刊VOCAL Character & UTAU排行榜"],
+            ["周刊VOCAL Character & UTAU排行榜"]))
+
+    def test_ordinary_song_categories_do_not_count(self):
+        self.assertFalse(navbox.is_ranking(
+            ["Category:2022年投稿至YouTube的歌曲"],
+            ["周刊VOCAL Character & UTAU排行榜"]))
+
+    def test_title_fallback(self):
+        """分类查询失败时总不能把榜单当歌曲再补回去。"""
+        self.assertTrue(navbox.is_ranking_title("周刊UTAU排行榜67"))
+        self.assertTrue(navbox.is_ranking_title("月刊VOCALOID排行榜250"))
+        self.assertFalse(navbox.is_ranking_title("周刊少年"))
+        self.assertFalse(navbox.is_ranking_title("某歌"))
+
+
 class MergeSongsTest(TestCase):
     def test_redirect_is_replaced_by_its_target(self):
         status = {"Boo! Boo! Etranger": {"redirect": True},
@@ -133,6 +159,14 @@ class MergeSongsTest(TestCase):
     def test_disambiguation_pages_are_dropped(self):
         status = {"Redial": {"disambig": True}}
         self.assertEqual([], merge_songs(["Redial"], [], status, {}))
+
+    def test_ranking_pages_are_dropped_from_both_sides(self):
+        """榜单页已经在清单里要拿掉，新创建的榜单也不能补进歌曲组。"""
+        status = {"周刊UTAU排行榜67": {"ranking": True}, "新歌": {}}
+        self.assertEqual(
+            ["甲", "新歌"],
+            merge_songs(["周刊UTAU排行榜67", "甲"], ["周刊UTAU排行榜68", "新歌"],
+                        status, {}))
 
     def test_redirect_to_a_disambiguation_page_is_dropped(self):
         status = {"某重定向": {"redirect": True}, "Redial": {"disambig": True}}
@@ -260,21 +294,42 @@ class RenderTest(TestCase):
         self.assertEqual("{{Navbox subgroup", lines[0])
         self.assertIn("|group1 = 1-10", lines[1])
         self.assertIn("{{links|n=4|" + "|".join(entries[:10]) + "}}", lines[2])
-        self.assertIn("|group2 = 11-11", lines[3])
+        self.assertIn("|group2 = 11", lines[3])
         self.assertIn("{{links|n=4|歌11}}", lines[4])
         self.assertEqual("     }}", lines[5])
+
+    def test_a_single_entry_group_has_no_range(self):
+        """只剩 1 条时写 `411`，不能写成 `411-411`（2026-12-07 修）。"""
+        lines = render_song_group(["甲"]).splitlines()
+        self.assertIn("|group1 = 1", lines[1])
+
+    def test_producer_group_groups_of_ten(self):
+        names = [f"P{i}" for i in range(1, 35)]
+        lines = navbox.render_producer_group(names).splitlines()
+        self.assertEqual("{{Navbox subgroup", lines[0])
+        self.assertIn("|group1 = 1-10", lines[1])
+        self.assertIn("{{tl|P1}}{{w}}{{tl|P2}}", lines[2])
+        self.assertIn("|group3 = 21-30", lines[5])
+        self.assertIn("|group4 = 31-34", lines[7])
+        self.assertEqual("     }}", lines[-1])
+
+    def test_producer_group_single_entry(self):
+        lines = navbox.render_producer_group(["甲"]).splitlines()
+        self.assertIn("|group1 = 1", lines[1])
 
     def test_template_group(self):
         self.assertEqual("{{tl|甲}}{{w}}{{tl|乙}}", render_template_group(["甲", "乙"]))
 
 
 class RebuildTest(TestCase):
-    def test_replaces_both_groups_and_keeps_the_rest(self):
+    def test_replaces_all_three_groups_and_keeps_the_rest(self):
         songs = [f"新{i}" for i in range(1, 13)]
-        text = rebuild(PAGE, songs, ["甲姬", "乙姬", "丙姬"])
+        text = rebuild(PAGE, songs, ["甲姬", "乙姬", "丙姬"], ["甲职", "乙职", "丙职"])
         self.assertIn("|group1 = 1-10", text)
         self.assertIn("|group2 = 11-12", text)
         self.assertIn("{{links|n=4|" + "|".join(songs[:10]) + "}}", text)
+        self.assertIn("|group4 = vocaloid职人模板", text)
+        self.assertIn("{{tl|甲职}}{{w}}{{tl|乙职}}{{w}}{{tl|丙职}}", text)
         self.assertEqual("{{tl|甲姬}}{{w}}{{tl|乙姬}}{{w}}{{tl|丙姬}}",
                          text[navbox.list_span(text, "歌姬模板", True)[0]:
                               navbox.list_span(text, "歌姬模板", True)[1]])
@@ -286,8 +341,8 @@ class RebuildTest(TestCase):
     def test_result_is_stable(self):
         """同样的输入再跑一次不会改动页面（不然机器人会自己跟自己打架）。"""
         songs = ["甲", "乙"]
-        once = rebuild(PAGE, songs, ["甲姬"])
-        twice = rebuild(once, songs, ["甲姬"])
+        once = rebuild(PAGE, songs, ["甲姬"], ["甲职"])
+        twice = rebuild(once, songs, ["甲姬"], ["甲职"])
         self.assertEqual(once, twice)
 
 
@@ -313,6 +368,10 @@ class FakeRequest:
         self.params = params
 
     def submit(self):
+        if self.params.get("list") == "categorymembers":
+            return {"query": {"categorymembers": [
+                {"title": "Category:" + name}
+                for name in self.responses.get("ranking_categories", [])]}}
         if self.params.get("list") == "usercontribs":
             return {"query": {"usercontribs": self.responses.get("contribs", [])}}
         if self.params.get("redirects") == "1":
@@ -352,6 +411,8 @@ class RunOnceTest(TestCase):
         patcher = patch.object(navbox, "PAGE_TITLE", "User:测试/贡献")
         patcher.start()
         self.addCleanup(patcher.stop)
+        navbox._RANKING_CATEGORY_CACHE = None
+        self.addCleanup(setattr, navbox, "_RANKING_CATEGORY_CACHE", None)
 
     def _run(self, text, write, responses):
         page = FakePage(text)
@@ -377,3 +438,22 @@ class RunOnceTest(TestCase):
         self.assertIn("新歌", text)
         self.assertNotIn("某消歧义", text)
         self.assertIn("{{tl|甲姬}}{{w}}{{tl|乙姬}}{{w}}{{tl|丙姬}}", text)
+
+    def test_ranking_page_is_not_added_as_a_song(self):
+        responses = {"contribs": [
+            {"ns": 0, "title": "周刊UTAU排行榜68",
+             "comment": "由 Vocawiki条目辅助工具 创建"},
+        ], "status": {"周刊UTAU排行榜68": {"ranking": True}}, "redirects": []}
+        changed, page = self._run(PAGE, True, responses)
+        self.assertFalse(changed)
+        self.assertEqual([], page.saved)
+
+    def test_new_producer_template_is_added(self):
+        responses = {"contribs": [
+            {"ns": 10, "title": "Template:丙职",
+             "comment": "由 Vocawiki条目辅助工具 创建：P主模板"},
+        ], "status": {"Template:丙职": {}}, "redirects": []}
+        changed, page = self._run(PAGE, True, responses)
+        self.assertTrue(changed)
+        text = page.saved[0][0]
+        self.assertIn("{{tl|甲职}}{{w}}{{tl|乙职}}{{w}}{{tl|丙职}}", text)

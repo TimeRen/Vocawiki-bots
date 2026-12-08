@@ -6,7 +6,7 @@
 * ``Vocawiki时期``  - 在 voca.wiki 上建的歌曲条目（萌百时期之前的那批在另一组，脚本不动）；
 * ``歌姬模板`` / ``vocaloid职人模板`` - 歌姬 / P主模板。
 
-每小时（或每天）跑一轮，做三件事：
+每小时（或每天）跑一轮，做这几件事：
 
 1. **补新条目**：``list=usercontribs&ucshow=new`` 取这个账号建过的页面，
    注释以「由 Vocawiki条目辅助工具 创建」开头（不含「同名条目消歧义」）的就是
@@ -25,10 +25,18 @@
 3. **歌姬模板只列主模板**：工具建的是 ``Template:IA/2026``、``Template:歌爱雪/2011``
    这种按年份拆的子页面，导航框里要的是 ``Template:IA``、``Template:歌爱雪``；
    子页面（名字里带 ``/``）一律不列。
+4. **榜单页不算歌曲条目**（2026-12-07 修）：``周刊UTAU排行榜63`` 这类也是用同一个
+   工具建的，编辑摘要一模一样，但它在 ``Category:榜单`` 子树下
+   （``周刊VOCAL Character & UTAU排行榜``），混进 ``Vocawiki时期`` 就成了 406 首歌
+   里夹着 5 期榜单。判定走分类树（``Category:榜单`` 两层），取不到分类时按标题
+   ``周刊…排行榜67`` 兜底，命中其一就丢掉。
+5. **``vocaloid职人模板`` 也自动补**：``…创建：P主模板`` 的模板按创建时间补进
+   ``|group4`` 的子组里；手写的 ``Ichi``、``Amala`` 等原样保留。
 
 ``Vocawiki时期`` 每组 10 条（``1-10`` / ``11-20`` …），按**创建时间**排序后重新编号；
-补回来的旧条目也会插回原来的位置，而不是排到最末尾。
-其余分组（萌百时期、列表、职人模板…）原样保留。
+补回来的旧条目也会插回原来的位置，而不是排到最末尾。只剩 1 条的组写成 ``411``，
+不写成 ``411-411``（2026-12-07 修）。
+其余分组（萌百时期、列表、VOCARAN…）原样保留。
 
 Everything is a dry run unless ``--write`` is given.
 """
@@ -50,9 +58,12 @@ USER_NAME = "人间百态"
 CREATE_NOTE = "由 Vocawiki条目辅助工具 创建"
 DISAMBIG_NOTE = "同名条目消歧义"
 SONG_GROUP = "Vocawiki时期"
+PRODUCER_GROUP = "vocaloid职人模板"        # P主模板那一组（页面上就是这个小写写法）
+PRODUCER_KIND = "P主模板"                  # 条目创建工具的摘要后缀：…创建：P主模板
 TEMPLATE_GROUP = "歌姬模板"
+VOCALIST_KIND = "歌姬模板"
 GROUP_SIZE = 10
-DEFAULT_SUMMARY = "更新贡献页：补 Vocawiki 时期条目与歌姬模板（机器人）"
+DEFAULT_SUMMARY = "更新贡献页：补 Vocawiki 时期条目、职人模板与歌姬模板（机器人）"
 REQUEST_BATCH = 50
 
 # 分组标题行 / 列表行的缩进（与页面原来的写法一致）
@@ -70,6 +81,27 @@ PAREN_SUFFIX_RE = re.compile(r"^(?P<base>.+?)\s*[(（][^()（）]+[)）]$")
 DISAMBIG_CATEGORIES = frozenset({"消歧义页", "消歧义", "disambiguation pages"})
 DISAMBIG_TEMPLATES = frozenset({"Template:消歧义页", "Template:Disambig",
                                 "Template:Disambig-list"})
+
+# 榜单页：条目创建工具也用来建 ``周刊UTAU排行榜63`` 这类页面，摘要都一样，
+# 只能看分类。``Category:榜单`` 子树（两层）里的分类都算，规则与
+# bots/mobilization_tally/presets.py 一致；分类树读不到时用下面这张兜底表。
+RANKING_ROOT_CATEGORY = "榜单"
+RANKING_AUXILIARY_CATEGORY = "榜单统计"    # 辅助页，不属于榜单本身
+RANKING_CATEGORY_DEPTH = 2
+RANKING_CATEGORY_FALLBACK = frozenset({
+    "Biliboard术力口周榜",
+    "NICONICO VOCALOID SONGS TOP20",
+    "月刊VOCALOID TOP30",
+    "周刊VOCAL Character & UTAU排行榜",
+    "日刊虚拟歌手外语排行榜",
+    "月刊虚拟歌手外语排行榜",
+    "周刊虚拟歌手外语排行榜",
+})
+# 接口失败时的标题兜底：``周刊UTAU排行榜67``、``月刊VOCALOID排行榜250``…
+RANKING_TITLE_RE = re.compile(r"^(?:周|月|日|年|不定期|增)刊.*排行榜\d+")
+
+# ``Category:榜单`` 子树只在进程内取一次（页面一轮要查两次状态）。
+_RANKING_CATEGORY_CACHE: Optional[frozenset] = None
 
 
 # ---------------------------------------------------------------- wikitext
@@ -204,13 +236,62 @@ def is_disambiguation(categories: Iterable[str], templates: Iterable[str]) -> bo
     return False
 
 
+def is_ranking_title(title: str) -> bool:
+    """标题看起来是不是某一期榜单（``周刊UTAU排行榜67``）。"""
+    return bool(RANKING_TITLE_RE.match((title or "").strip()))
+
+
+def is_ranking(categories: Iterable[str], ranking: Iterable[str]) -> bool:
+    """这个页面是不是榜单页：``Category:榜单`` 子树下的分类命中即算。"""
+    keys = set(ranking)
+    for name in categories:
+        if str(name or "").split(":", 1)[-1].strip() in keys:
+            return True
+    return False
+
+
+def ranking_categories(site) -> frozenset:
+    """``Category:榜单`` 子树里的分类名（一层 ``榜单`` 加两层子分类）。"""
+    global _RANKING_CATEGORY_CACHE
+    if _RANKING_CATEGORY_CACHE is not None:
+        return _RANKING_CATEGORY_CACHE
+    found: set = set()
+    seen = {RANKING_ROOT_CATEGORY}
+    queue = [(RANKING_ROOT_CATEGORY, 0)]
+    while queue:
+        title, depth = queue.pop(0)
+        if depth >= RANKING_CATEGORY_DEPTH:
+            continue
+        try:
+            data = site.simple_request(
+                action="query", format="json", formatversion="2",
+                list="categorymembers", cmtitle="Category:" + title,
+                cmtype="subcat", cmlimit="max").submit()
+        except Exception as exc:          # noqa: BLE001 - 一次失败不该让整轮挂掉
+            pywikibot.warning(f"读榜单分类失败（{title}）：{exc}")
+            break
+        for member in data.get("query", {}).get("categorymembers") or []:
+            name = str(member.get("title") or "").split(":", 1)[-1].strip()
+            if not name or name in seen or name == RANKING_AUXILIARY_CATEGORY:
+                continue
+            seen.add(name)
+            found.add(name)
+            queue.append((name, depth + 1))
+        time.sleep(0.2)
+    if not found:                        # 分类树没读到：退回写死的名单
+        found = set(RANKING_CATEGORY_FALLBACK)
+    _RANKING_CATEGORY_CACHE = frozenset(found)
+    return _RANKING_CATEGORY_CACHE
+
+
 def render_links(entries: Sequence[str], prefix: str = "|list") -> List[str]:
     """条目 → 每 10 条一组的 ``|groupN`` / ``|listN`` 行。"""
     lines: List[str] = []
     for number, start in enumerate(range(0, len(entries), GROUP_SIZE), 1):
         chunk = entries[start:start + GROUP_SIZE]
         first = start + 1
-        lines.append(f"{GROUP_INDENT}|group{number} = {first}-{first + len(chunk) - 1}")
+        label = f"{first}" if len(chunk) == 1 else f"{first}-{first + len(chunk) - 1}"
+        lines.append(f"{GROUP_INDENT}|group{number} = {label}")
         body = "|".join(chunk)
         lines.append(f"{GROUP_INDENT}{prefix}{number}  = " + "{{links|n=4|" + body + "}}")
     return lines
@@ -226,6 +307,19 @@ def render_song_group(entries: Sequence[str]) -> str:
 def render_template_group(names: Sequence[str]) -> str:
     """``歌姬模板`` 的一行 ``{{tl|甲}}{{w}}{{tl|乙}}``。"""
     return "{{w}}".join("{{tl|%s}}" % name for name in names)
+
+
+def render_producer_group(names: Sequence[str]) -> str:
+    """``vocaloid职人模板`` 的整块 ``{{Navbox subgroup …}}``（每 10 个一组）。"""
+    lines = ["{{Navbox subgroup"]
+    for number, start in enumerate(range(0, len(names), GROUP_SIZE), 1):
+        chunk = names[start:start + GROUP_SIZE]
+        first = start + 1
+        label = f"{first}" if len(chunk) == 1 else f"{first}-{first + len(chunk) - 1}"
+        lines.append(f"{GROUP_INDENT}|group{number} = {label}")
+        lines.append(f"{GROUP_INDENT}|list{number}  = " + render_template_group(chunk))
+    lines.append(CLOSING_INDENT + "}}")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- 清洗
@@ -294,6 +388,8 @@ def merge_songs(existing: Sequence[str], creations: Sequence[str],
                 result.append(entry)
             continue
         info = status.get(title, {})
+        if info.get("ranking") or is_ranking_title(title):
+            continue                         # 榜单页不是歌曲条目
         if info.get("disambig"):             # 消歧义页不是歌曲条目
             continue
         if info.get("redirect"):
@@ -310,6 +406,8 @@ def merge_songs(existing: Sequence[str], creations: Sequence[str],
 
     for title in creations:
         info = status.get(title, {})
+        if info.get("ranking") or is_ranking_title(title):
+            continue                         # 榜单页不往歌曲组里补
         if info.get("disambig"):
             continue
         resolution = redirects.get(title, title) if info.get("redirect") else title
@@ -341,10 +439,13 @@ def merge_templates(existing: Sequence[str], creations: Sequence[str],
     return result
 
 
-def rebuild(text: str, songs: Sequence[str], templates: Sequence[str]) -> str:
-    """把两段新内容写回整页 wikitext（区间从后往前替换，免得下标错位）。"""
+def rebuild(text: str, songs: Sequence[str], templates: Sequence[str],
+            producers: Sequence[str]) -> str:
+    """把三段新内容写回整页 wikitext（区间从后往前替换，免得下标错位）。"""
     spans = [(list_span(text, SONG_GROUP), render_song_group(songs)),
-             (list_span(text, TEMPLATE_GROUP, single_line=True), render_template_group(templates))]
+             (list_span(text, PRODUCER_GROUP), render_producer_group(producers)),
+             (list_span(text, TEMPLATE_GROUP, single_line=True),
+              render_template_group(templates))]
     for (start, end), value in sorted(spans, key=lambda item: item[0][0], reverse=True):
         text = text[:start] + value + text[end:]
     return text
@@ -369,8 +470,9 @@ def fetch_creations(site, user: str = USER_NAME) -> List[Dict]:
 
 
 def page_status(site, titles: Sequence[str]) -> Dict[str, Dict]:
-    """``{标题: {missing, redirect, disambig}}``。"""
+    """``{标题: {missing, redirect, disambig, ranking}}``。"""
     status: Dict[str, Dict] = {}
+    ranking = ranking_categories(site)
     wanted = [title for title in dict.fromkeys(titles) if queryable(title)]
     for start in range(0, len(wanted), REQUEST_BATCH):
         chunk = wanted[start:start + REQUEST_BATCH]
@@ -385,6 +487,7 @@ def page_status(site, titles: Sequence[str]) -> Dict[str, Dict]:
                 "missing": bool(page.get("missing")),
                 "redirect": bool(page.get("redirect")),
                 "disambig": is_disambiguation(categories, templates),
+                "ranking": is_ranking(categories, ranking) or is_ranking_title(page.get("title", "")),
             }
         time.sleep(0.2)
     return status
@@ -437,8 +540,10 @@ def run_once(site, write: bool = False, summary: Optional[str] = None) -> bool:
     original = page.text or ""
 
     songs_span = list_span(original, SONG_GROUP)
+    producer_span = list_span(original, PRODUCER_GROUP)
     template_span = list_span(original, TEMPLATE_GROUP, single_line=True)
     existing_songs = parse_links(original[songs_span[0]:songs_span[1]])
+    existing_producers = parse_templates(original[producer_span[0]:producer_span[1]])
     existing_templates = parse_templates(original[template_span[0]:template_span[1]])
 
     contributions = fetch_creations(site)
@@ -447,23 +552,29 @@ def run_once(site, write: bool = False, summary: Optional[str] = None) -> bool:
     new_songs.reverse()                      # ucshow=new 是倒序，补进来要按创建顺序
     # 创建时间用来把补回来的条目插到原位置（清单按创建顺序编号）
     created_at = {row["title"]: str(row.get("timestamp") or "") for row in song_rows}
-    new_templates = template_creations(contributions, TEMPLATE_GROUP)
+    new_templates = template_creations(contributions, VOCALIST_KIND)
+    new_producers = template_creations(contributions, PRODUCER_KIND)
+    new_producers.reverse()                  # 同样按创建顺序补，别排成倒序
 
     titles = [entry_target(entry) for entry in existing_songs] + new_songs
-    titles += ["Template:" + name for name in [*existing_templates, *new_templates]]
+    titles += ["Template:" + name
+               for name in [*existing_producers, *existing_templates,
+                            *new_producers, *new_templates]]
     status = page_status(site, titles)
     redirects = redirect_map(site, titles)
     # 重定向的目标也要看：目标可能是消歧义页，那样整条都不该留
     status.update(page_status(site, [target for target in redirects.values() if target]))
 
     songs = merge_songs(existing_songs, new_songs, status, redirects, created_at)
+    producers = merge_templates(existing_producers, new_producers, status)
     templates = merge_templates(existing_templates, new_templates, status)
-    text = rebuild(original, songs, templates)
+    text = rebuild(original, songs, templates, producers)
 
     added_songs = len(songs) - len(existing_songs)
     pywikibot.output(f"Vocawiki时期：{len(existing_songs)} → {len(songs)} 条"
                      f"（新增 {max(0, added_songs)}）")
-    pywikibot.output(f"歌姬模板：{existing_templates} → {templates}")
+    pywikibot.output(f"{PRODUCER_GROUP}：{len(existing_producers)} → {len(producers)} 个")
+    pywikibot.output(f"歌姬模板：{len(existing_templates)} → {len(templates)} 个")
 
     if text.rstrip() == original.rstrip():
         pywikibot.output("页面无需更新。")
@@ -479,7 +590,7 @@ def run_once(site, write: bool = False, summary: Optional[str] = None) -> bool:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="更新贡献页的「Vocawiki时期」与「歌姬模板」")
+        description="更新贡献页的「Vocawiki时期」「vocaloid职人模板」与「歌姬模板」")
     parser.add_argument("--write", action="store_true", help="保存页面（默认只干跑）")
     parser.add_argument("--summary", default=None, help="编辑摘要")
     args = parser.parse_args()

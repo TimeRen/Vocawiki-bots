@@ -731,50 +731,83 @@ def oldest_revision(page: Page):
         return revision_text(page, revid), revid
 
 
-# 从用户页草稿转正的移动摘要：`移动页面[[User:Kuukigyo/草稿/dmbx]]至[[大漠波新]]，不留重定向`
-MOVE_FROM_USER_RE = re.compile(
-    r"移动页面\[\[(?:[Uu]ser|[Uu]|用户|用戶)\s*:[^\]]*\]\]至\[\[")
+# 从用户页草稿转正的移动摘要：
+# `移动页面[[User:Kuukigyo/草稿/dmbx]]至[[大漠波新]]，不留重定向`
+# 源与目标都要看：`移动页面[[User:甲/草稿]]至[[User:甲/成品]]` 是草稿改名，**不是**转正。
+MOVE_RE = re.compile(r"移动页面\[\[(?P<src>[^\]]+)\]\]至\[\[(?P<dst>[^\]]+)\]\]")
+USER_NAMESPACE_RE = re.compile(r"^(?:[Uu]ser|[Uu]|用户|用戶|小工具)(?:\s+talk|\s*讨论|\s*對話)?\s*:")
 CREATION_SCAN_LIMIT = 500
 
 # 页面标题 -> (创建版正文, revid)；一轮 job 一个进程，够用
 _CREATION_REVISIONS: Dict[str, tuple] = {}
+# 页面标题 -> (进入主命名空间的时间戳, revid)
+_CREATION_TIMES: Dict[str, tuple] = {}
 
 
 def reset_creation_revisions() -> None:
     """清空「创建版本」缓存（单测用）。"""
     _CREATION_REVISIONS.clear()
+    _CREATION_TIMES.clear()
+
+
+def is_promotion(comment: str) -> bool:
+    """这条摘要是不是「从用户命名空间移进主命名空间」（草稿转正）。"""
+    match = MOVE_RE.search(comment or "")
+    if not match:
+        return False
+    return bool(USER_NAMESPACE_RE.match(match.group("src").strip())
+                and not USER_NAMESPACE_RE.match(match.group("dst").strip()))
+
+
+def _scan_creation(page: Page) -> None:
+    """扫一遍历史，把「转正」版本与时间戳写进缓存（每个标题只扫一次）。"""
+    title = page.title()
+    revision = None
+    try:
+        for item in page.revisions(reverse=True, total=CREATION_SCAN_LIMIT):
+            if is_promotion(item.get("comment") or ""):
+                revision = item                # 取**最后一次**转正：中间可能手滑过好几回
+    except Exception as exc:                     # noqa: BLE001  读不到历史就退回第一版
+        pywikibot.warning(f"{page.title()}：扫历史找「转正」版本失败（{exc}）")
+    if revision is None:
+        text, revid = oldest_revision(page)
+        _CREATION_REVISIONS[title] = (text, revid)
+        _CREATION_TIMES[title] = (None, revid)
+        return
+    revid = revision.get("revid")
+    _CREATION_REVISIONS[title] = (revision_text(page, revid), revid)
+    _CREATION_TIMES[title] = (revision.get("timestamp"), revid)
 
 
 def creation_revision(page: Page):
-    """`(正文, revid)`：页面**进入主命名空间**的那一版。
+    """`(正文, revid)`：页面**最后一次进入主命名空间**的那一版。
 
     从用户页草稿移进来的页面，历史里带着草稿的全部版本：`大漠波新` 的草稿 12-05 03:11
     以 566 字节开个头，写到 44,070 字节，06:25 才「草稿转正」。按第一版算「创建」只有
-    2.83 分（2026-12-06 反馈）。所以先找**第一条**「移动页面[[User:…]]至…」的版本
-    ——移动产生的空版本，正文就是移进来的内容；找不到（一开始就建在主命名空间）
-    才退回页面第一版。普通改名（主命名空间之间移动）不算「创建」。
+    2.83 分（2026-12-06 反馈）。所以找「移动页面[[User:…]]至[[主命名空间…]]」的版本
+    ——移动产生的空版本，正文就是移进来的内容。
+
+    取**最后一次**：`EasyPop` 第一次转正是手滑的 21 字节（随即清空），中间还有一笔
+    User→User 的草稿改名，真正的转正在一天半之后、57,276 字节（2026-12-08 反馈）。
+    找不到（一开始就建在主命名空间）才退回页面第一版。主命名空间之间的普通改名不算「创建」。
 
     结果按标题缓存：一轮里同一页面只扫一次历史。
     """
     title = page.title()
-    if title in _CREATION_REVISIONS:
-        return _CREATION_REVISIONS[title]
-    found = None
-    try:
-        for revision in page.revisions(reverse=True, total=CREATION_SCAN_LIMIT):
-            if not MOVE_FROM_USER_RE.search(revision.get("comment") or ""):
-                continue
-            revid = revision.get("revid")
-            text = revision_text(page, revid)
-            if text is not None:
-                found = (text, revid)
-            break
-    except Exception as exc:                         # noqa: BLE001  读不到历史就退回第一版
-        pywikibot.warning(f"{page.title()}：扫历史找「转正」版本失败（{exc}）")
-    if found is None:
-        found = oldest_revision(page)
-    _CREATION_REVISIONS[title] = found
-    return found
+    if title not in _CREATION_REVISIONS:
+        _scan_creation(page)
+    return _CREATION_REVISIONS[title]
+
+
+def creation_timestamp(page: Page):
+    """`(进入主命名空间的时间戳, revid)`：给「这页算不算活动期内建的」用。
+
+    有转正版本就取转正那一刻，否则取第一版的 `timestamp`。读不到返回 `(None, None)`。
+    """
+    title = page.title()
+    if title not in _CREATION_TIMES:
+        _scan_creation(page)
+    return _CREATION_TIMES[title]
 
 
 def article_creation_points(page: Page, revid: Optional[int] = None):

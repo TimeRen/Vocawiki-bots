@@ -29,7 +29,8 @@ from bots.mobilization_tally.presets import (ARTICLE_SCORE_CATEGORY,
                                              TEMPLATE_SCORE_CATEGORY,
                                              TRANSLATION_KEYWORDS,
                                              TRANSLATION_SCORE_CATEGORY,
-                                             article_creation_points, get_preset,
+                                             article_creation_points,
+                                             creation_timestamp, get_preset,
                                              is_imported_creation, ranking_points,
                                              scored_line, template_creation_points,
                                              translation_annotators,
@@ -213,12 +214,18 @@ def _as_datetime(value) -> Optional[datetime]:
     return parse_timestamp(value)
 
 
-def translation_credits(site, candidates: Sequence[str], users: Sequence[str]) -> Dict[str, dict]:
-    """`{页面: {"users": [署名者], "points": 分数}}`：页面信息栏里写明的译者。
+def translation_credits(site, candidates: Sequence[str], users: Sequence[str],
+                        window=None) -> Dict[str, dict]:
+    """`{页面: {"users": [署名者], "points": 分数, "new_in_window": bool}}`：页面上写明的译者。
 
     只留**报名者**——署名写了站外的人（或没报名的用户）时谁也不记，免得把分数记到
     参与者以外的人头上。译文有效字节为 0 的页面跳过。正文是批量取的
     （`site.preloadpages`，每批 50 个），一轮多花一两个请求。
+
+    `new_in_window` 表示这页是**活动期内**建立 / 草稿转正的（`window` 是
+    `(起, 止)` 两个 datetime）。补分只认这种页：`Poltergeist(Noz.)` 的翻译 2026-07-11
+    就在页面里了，Kuukigyo 活动期内一次都没编辑过它，不能因为署名是他就算进去
+    （2026-12-08 反馈）。
 
     这一步解决两类问题：
       * `PANI PANI`：页面写着 Kuukigyo 译的，他却从没编辑过这一页 → 由这里补分；
@@ -251,8 +258,13 @@ def translation_credits(site, candidates: Sequence[str], users: Sequence[str]) -
         points = translation_points(_translated_bytes(text))
         if points <= 0:
             continue
-        credits[page.title()] = {"users": names, "points": points}
-        pywikibot.output(f"  @ 译者署名：{page.title()} → " + "、".join(names))
+        created, _ = creation_timestamp(page)
+        new_in_window = bool(window) and created is not None and in_window(
+            parse_timestamp(created), window[0], window[1])
+        credits[page.title()] = {"users": names, "points": points,
+                                 "new_in_window": new_in_window}
+        pywikibot.output(f"  @ 译者署名：{page.title()} → " + "、".join(names)
+                         + ("" if new_in_window else "（活动期前就有，不补分）"))
     return credits
 
 
@@ -262,10 +274,15 @@ def backfill_translation_lines(credits: Dict[str, dict], scoreboard_text: str
 
     `PANI PANI` 这类没有任何人编辑摘要写过「翻译歌词」的页面，只有靠署名才拿得到分。
     已经有行的（`肠肝胆` 搬家之后）不会重复加。多人共同署名时按人数均分。
+
+    **只补活动期内建立 / 转正的页**（`new_in_window`）：活动前就存在的译文不该在
+    这次活动里再记一次（`Poltergeist(Noz.)` 的译文 2026-07-11 就有了）。
     """
     existing = existing_score_keys(scoreboard_text)
     additions: Dict[str, Dict[str, List[str]]] = {}
     for title, info in credits.items():
+        if not info.get("new_in_window"):
+            continue
         names = info.get("users") or []
         points = float(info.get("points") or 0)
         if not names or points <= 0:
@@ -428,7 +445,7 @@ def run_once(site, target: str = TARGET_DEFAULT, write: bool = False,
             pywikibot.output(f"全量重扫（{len(full_scan)} 人）：{dropped} 行页面上已经有了，跳过"
                              "（同一次编辑不会因为字节口径变了再记一行）")
     # 页面信息栏里写明的译者：分归译者，不归「把译文献上去」的人（见 `vj_translate`）
-    credits = translation_credits(site, candidates, users)
+    credits = translation_credits(site, candidates, users, window=(start, end))
     scoreboard_text, added = add_score_lines(scoreboard_text, additions, redirects,
                                              credits={page: info["users"]
                                                       for page, info in credits.items()})

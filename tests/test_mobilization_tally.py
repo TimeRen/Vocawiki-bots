@@ -277,6 +277,40 @@ class ProducerCreationRevisionTest(TestCase):
             text, revid = pr.creation_revision(page)
         self.assertEqual((400, 1), (len(text), revid))
 
+    def test_last_promotion_wins(self):
+        """`EasyPop` 的形状：先手滑转正 21 字节、中间 User→User 改名，最后才真正转正。"""
+        page = self._page("EasyPop", "x" * 57276, [
+            {"revid": 1, "comment": "东方璨巡天移动页面[[User:东方璨巡天/一滴P]]至[[一滴P]]：草稿转正"},
+            {"revid": 2, "comment": "清空全部内容"},
+            {"revid": 3, "comment": "东方璨巡天移动页面[[User:东方璨巡天/一滴P]]至"
+                                   "[[User:东方璨巡天/EasyPop]]，不留重定向"},
+            {"revid": 4, "comment": ""},
+            {"revid": 5, "comment": "东方璨巡天移动页面[[User:东方璨巡天/EasyPop]]至"
+                                   "[[EasyPop]]，不留重定向：草稿转正"},
+        ])
+        sizes = {1: 21, 2: 0, 3: 0, 4: 57276, 5: 57276}
+        with mock.patch.object(pr, "revision_text",
+                               side_effect=lambda page_, revid: "x" * sizes[revid]):
+            text, revid = pr.creation_revision(page)
+        self.assertEqual((57276, 5), (len(text), revid))
+
+    def test_move_between_user_pages_is_not_a_promotion(self):
+        self.assertTrue(pr.is_promotion("甲移动页面[[User:甲/草稿]]至[[成品]]：草稿转正"))
+        self.assertTrue(pr.is_promotion("甲移动页面[[U:甲/草稿]]至[[成品]]"))
+        self.assertFalse(pr.is_promotion("甲移动页面[[User:甲/草稿]]至[[User:甲/成品]]"))
+        self.assertFalse(pr.is_promotion("甲移动页面[[旧名字]]至[[新名字]]：改名"))
+        self.assertFalse(pr.is_promotion("创建页面，内容为“…”"))
+
+    def test_creation_timestamp_follows_the_promotion(self):
+        page = self._page("EasyPop", "", [
+            {"revid": 1, "timestamp": "2026-12-06T15:14:40Z",
+             "comment": "甲移动页面[[User:甲/草稿]]至[[一滴P]]：草稿转正"},
+            {"revid": 5, "timestamp": "2026-12-08T09:16:45Z",
+             "comment": "甲移动页面[[User:甲/EasyPop]]至[[EasyPop]]：草稿转正"},
+        ])
+        with mock.patch.object(pr, "revision_text", return_value="x"):
+            self.assertEqual(("2026-12-08T09:16:45Z", 5), pr.creation_timestamp(page))
+
     def test_history_is_scanned_once_per_page(self):
         page = self._page("大漠波新", "", [{"revid": 2, "comment": "移动页面[[User:a/b]]至[[大漠波新]]"}])
         with mock.patch.object(pr, "revision_text", return_value="x" * 400) as reader:
@@ -355,7 +389,7 @@ class TranslationAnnotationTest(TestCase):
 
 
 class TranslationCreditsTest(TestCase):
-    """署名环节：只留报名者，译文为 0 的页面跳过。"""
+    """署名环节：只留报名者，译文为 0 的页面跳过，活动前建好的页标 `new_in_window=False`。"""
 
     def setUp(self):
         self.pages = {
@@ -366,7 +400,9 @@ class TranslationCreditsTest(TestCase):
             "没有译文的歌": "*翻译：{{User|Kuukigyo}}\n{{LyricsKai|original=あ}}",
         }
 
-    def _credits(self, titles, users):
+    def _credits(self, titles, users, window=None, created=None):
+        created = created or {}
+
         class FakeSite:
             def preloadpages(inner, targets, groupsize=50, content=True):
                 for page in targets:
@@ -374,35 +410,64 @@ class TranslationCreditsTest(TestCase):
                         page.text = self.pages[page.title()]
                 return iter([])
 
-        with mock.patch.object(mt, "Page", side_effect=lambda site, title: FakePage(title)):
-            return mt.translation_credits(FakeSite(), titles, users)
+        def fake_creation_timestamp(page):
+            return created.get(page.title(), ("2026-12-05T08:08:00Z", 1))
+
+        with mock.patch.object(mt, "Page", side_effect=lambda site, title: FakePage(title)), \
+             mock.patch.object(mt, "creation_timestamp", side_effect=fake_creation_timestamp):
+            return mt.translation_credits(FakeSite(), titles, users, window=window)
 
     def test_only_participants_are_credited(self):
         credits = self._credits(["PANI PANI", "站外译者的歌", "没有译文的歌"],
                                 ["Kuukigyo", "Zhoumou"])
-        # "啊" * 150 = 450 字节 → 450 / 150 = 3.0
-        self.assertEqual({"PANI PANI": {"users": ["Kuukigyo"], "points": 3.0}}, credits)
+        # "啊" * 150 = 450 字节 → 450 / 150 = 3.0；没给窗口就不算「活动期内」
+        self.assertEqual({"PANI PANI": {"users": ["Kuukigyo"], "points": 3.0,
+                                        "new_in_window": False}}, credits)
+
+    def test_page_created_in_window_is_marked(self):
+        credits = self._credits(["PANI PANI"], ["Kuukigyo"],
+                                window=(datetime(2026, 12, 1, tzinfo=CST),
+                                        datetime(2027, 2, 15, tzinfo=CST)))
+        self.assertTrue(credits["PANI PANI"]["new_in_window"])
+
+    def test_page_created_before_the_event_is_not_marked(self):
+        """`Poltergeist(Noz.)` 的形状：译文 7 月就在页面里了。"""
+        credits = self._credits(["PANI PANI"], ["Kuukigyo"],
+                                window=(datetime(2026, 12, 1, tzinfo=CST),
+                                        datetime(2027, 2, 15, tzinfo=CST)),
+                                created={"PANI PANI": ("2026-07-11T15:28:00Z", 222723)})
+        self.assertFalse(credits["PANI PANI"]["new_in_window"])
 
 
 class BackfillTranslationTest(TestCase):
-    """署名者名下还没有这一页的行时补一行；已有的不重复加。"""
+    """署名者名下还没有这一页的行时补一行；已有的、活动前就有的都不补。"""
 
     def test_missing_line_is_backfilled(self):
         scoreboard = "== -{[[U:Kuukigyo|Kuukigyo]]}- ==\n=== 创建歌曲 ===\n#[[某歌]]（+1.50）\n"
         additions = mt.backfill_translation_lines(
-            {"PANI PANI": {"users": ["Kuukigyo"], "points": 1.5}}, scoreboard)
+            {"PANI PANI": {"users": ["Kuukigyo"], "points": 1.5, "new_in_window": True}},
+            scoreboard)
         self.assertEqual({"Kuukigyo": {"歌词翻译": ["[[PANI PANI]]（+1.50）"]}}, additions)
+
+    def test_page_from_before_the_event_is_skipped(self):
+        """`Poltergeist(Noz.)`：活动前就有的译文不补分（2026-12-08 反馈）。"""
+        additions = mt.backfill_translation_lines(
+            {"Poltergeist(Noz.)": {"users": ["Kuukigyo"], "points": 11.88,
+                                   "new_in_window": False}}, SCOREBOARD)
+        self.assertEqual({}, additions)
 
     def test_existing_line_is_not_added_again(self):
         scoreboard = ("== -{[[U:Kuukigyo|Kuukigyo]]}- ==\n=== 歌词翻译 ===\n"
                       "#[[PANI PANI]]（+1.50）\n")
         additions = mt.backfill_translation_lines(
-            {"PANI PANI": {"users": ["Kuukigyo"], "points": 1.5}}, scoreboard)
+            {"PANI PANI": {"users": ["Kuukigyo"], "points": 1.5, "new_in_window": True}},
+            scoreboard)
         self.assertEqual({}, additions)
 
     def test_multiple_translators_share_the_points(self):
         additions = mt.backfill_translation_lines(
-            {"合唱曲": {"users": ["甲", "乙"], "points": 3.0}}, SCOREBOARD)
+            {"合唱曲": {"users": ["甲", "乙"], "points": 3.0, "new_in_window": True}},
+            SCOREBOARD)
         for name in ("甲", "乙"):
             self.assertEqual(["[[合唱曲]]（+1.50）"], additions[name]["歌词翻译"])
 

@@ -307,7 +307,10 @@ def rescore_want(site):
         if category == RANKING_SCORE_CATEGORY:
             return ranking_points(title), None
         if category == TEMPLATE_SCORE_CATEGORY:
-            return template_creation_points(Page(site, title))
+            # 蓝链不足 2 个 → 规则上不记分，返回 0 让 rescore 把这一行删掉：
+            # 父模板只转写年份子页时就是这样，留着 +62.00 是重复计分（2026-12-12 反馈）
+            result = template_creation_points(Page(site, title))
+            return (0.0, None) if result is None else result
         if category == ARTICLE_SCORE_CATEGORY:
             # 「创建」按进入主命名空间那一版算（草稿转正的页面用移动那一版）
             return article_creation_points(Page(site, title))

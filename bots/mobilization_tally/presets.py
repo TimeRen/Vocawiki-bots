@@ -12,7 +12,8 @@
   * 榜单按内容多寡计分：只有主榜 10 分、双榜单 15 分、U榜（两个榜单以上）20 分、
     年刊 30 分、特刊默认 20 分；系列与分值的对应见 `RANKING_SERIES_POINTS`。
     榜单按 `Category:榜单` 的分类树判定，`…/门番`、`…/冠军曲` 这类辅助页不算；
-  * 大家族模板 每 10 个（蓝链）链接 1 分，至少要 2 个；
+  * 大家族模板 每 10 个（蓝链）链接 1 分，至少要 2 个；只算模板**自己**列出的链接，
+    转写进来的年份子页（`Template:X/2009`）由子页各自的记分行算，父页不重复计；
   * P主 / 歌姬 / 引擎 / 音乐专辑 / 活动 / 概念 / 用语等条目 = 有效字节 / 200
     （不足 100 字节即 0 分，不写行）；字节数按**创建那一版**算，后续扩充另有「内容扩充」；
   * 内容扩充同上，但该笔原始增量要 ≥ 500 字节；
@@ -540,12 +541,44 @@ def _subject_titles(page: Page) -> set:
     return {name.strip(), ":" + name.strip()}
 
 
+def _family_subpage_links(page: Page) -> set:
+    """本页转写的家谱子页（`Template:X/…`）里已经列举的链接。
+
+    子页各自也会单独记一条创建分（同一个「创建大家族模板」类别），所以父页面不能
+    按展开后的全部链接再算一遍：`Template:巡音流歌` 正文只有
+    `{{#invoke:Nav|box|list1 = {{巡音流歌/2009|…}} …}}`，展开后 620 个链接全来自
+    18 个年份子页，2026-12-12 因此被重复记了 +62.00（主模板自己一个作品都没列）。
+    """
+    site = get_site()
+    title = (page.title() or "").strip()
+    if site is None:                                 # 单测 / 离线：没有站点就比不了子页
+        candidate = getattr(page, "site", None)
+        site = candidate() if callable(candidate) else candidate
+    inherited: set = set()
+    if not title or site is None:
+        return inherited
+    for template in wtp.parse(page.text or "").templates:
+        name = (template.name or "").strip()
+        if not name or "/" not in name:
+            continue
+        full = name if ":" in name else "Template:" + name
+        if not full.startswith(title + "/"):
+            continue
+        try:
+            inherited.update(t.strip() for t in get_links_in_template(Page(site, full)) if t)
+        except Exception as exc:                     # noqa: BLE001  读不到子页就当没转写
+            pywikibot.warning(f"{title}：读子页 {full} 失败（{exc}）")
+    return inherited
+
+
 def article_links_in_template(page: Page) -> tuple:
     """模板里的条目链接：返回 `(列举的链接, 蓝链)`，两个都是去重的 ns0 标题。
 
     * **列举的链接**用来算分（规则「每10个链接（至歌曲条目和专辑）计1分」）——
       列举出来就算，哪怕条目还没建；模板自身标题那个链接（`<模板名>` / `:<模板名>`，
-      导航框标题指向 P主 自己）不算作品，排除。
+      导航框标题指向 P主 自己）不算作品，排除。只算**这个页面自己**列举的：
+      转写进来的家谱子页（`{{X/2009}}` 这类）已经由子页各自的记分行计过分，
+      再按展开结果算一遍就是重复（见 `_family_subpage_links`）。
     * **蓝链**只用来判断门槛（规则「至少有2个指向不同歌曲/P主条目的蓝链」）。
       门槛按字面算：导航框标题指向的是 P主 条目，它也是蓝链就计入（`Template:Kono`
       只有 `月降夜` 一个作品蓝链，加上自身的 `Kono` 才够 2 个）。
@@ -555,6 +588,7 @@ def article_links_in_template(page: Page) -> tuple:
     """
     site = get_site() or page.site()
     subject = _subject_titles(page)
+    inherited = _family_subpage_links(page)
     links: List[str] = []
     subject_links: List[str] = []
     seen = set()
@@ -563,6 +597,8 @@ def article_links_in_template(page: Page) -> tuple:
         if not title or title in seen:
             continue
         seen.add(title)
+        if title in inherited:                       # 子页自己的记分行已经算过
+            continue
         if not _is_article_title(site, title):
             continue
         if title in subject:

@@ -630,6 +630,63 @@ class RescoreTest(TestCase):
         self.assertIn("#[[某歌]]（+9.00）", text)
 
 
+class ZeroTemplateRescoreTest(TestCase):
+    """大家族模板重算成 0 分（蓝链不足 2 个门槛）时把行删掉。
+
+    2026-12-12 反馈：`Template:巡音流歌` 只转写 18 个年份子页，展开后算出 624 个链接
+    记了 +62.00，而子页各有一行。现在父模板算得 0 分，这一行必须从计分板消失。
+    """
+
+    SCOREBOARD = """== -{[[U:丙|丙]]}- ==
+=== 创建大家族模板 ===
+#[[Template:巡音流歌/2009]]（+13.80）
+#[[Template:巡音流歌]]（+62.00）
+"""
+
+    RECORDED = {
+        pr.TEMPLATE_SCORE_CATEGORY: {
+            "Template:巡音流歌/2009": {"points": 13.8, "revid": None},
+            "Template:巡音流歌": {"points": 62.0, "revid": None},
+        },
+    }
+
+    @staticmethod
+    def want(category, title, record):
+        if category != pr.TEMPLATE_SCORE_CATEGORY:
+            return None
+        # 父模板只转写子页 → template_creation_points 返回 None → want 给 0
+        return (13.8, None) if title.endswith("/2009") else (0.0, None)
+
+    def test_zero_row_is_deleted(self):
+        text, changes, recorded, _ = us.rescore_scoreboard(self.SCOREBOARD, self.want,
+                                                           self.RECORDED)
+        self.assertNotIn("Template:巡音流歌]]", text)
+        self.assertIn("Template:巡音流歌/2009]]（+13.80）", text)
+        self.assertEqual(1, changes)
+        self.assertEqual({"points": 0.0, "revid": None},
+                         recorded[pr.TEMPLATE_SCORE_CATEGORY]["Template:巡音流歌"])
+
+    def test_last_row_removal_drops_the_heading(self):
+        text, _, _, _ = us.rescore_scoreboard(
+            "== -{[[U:丙|丙]]}- ==\n=== 创建大家族模板 ===\n"
+            "#[[Template:巡音流歌]]（+62.00）\n\n",
+            self.want,
+            {pr.TEMPLATE_SCORE_CATEGORY:
+             {"Template:巡音流歌": {"points": 62.0, "revid": None}}})
+        self.assertNotIn("创建大家族模板", text)
+
+    def test_judge_edited_row_is_still_left_alone(self):
+        """评委把 62.00 改成 60.00 → 记录对不上，不删。"""
+        text, changes, _, _ = us.rescore_scoreboard(
+            "== -{[[U:丙|丙]]}- ==\n=== 创建大家族模板 ===\n"
+            "#[[Template:巡音流歌]]（+60.00）\n",
+            self.want,
+            {pr.TEMPLATE_SCORE_CATEGORY:
+             {"Template:巡音流歌": {"points": 62.0, "revid": None}}})
+        self.assertIn("（+60.00）", text)
+        self.assertEqual(0, changes)
+
+
 class SeedRescoreTest(TestCase):
     """`--seed-rescore 类别`：只把**指定类别**里没记录的历史行重算并补记录。"""
 
@@ -1026,6 +1083,73 @@ class TemplateLinksTest(TestCase):
                                   ["Yamyi"])
         self.assertEqual(["Yamyi"], links)
         self.assertEqual(["Yamyi"], blue)
+
+
+class FamilyTemplateLinksTest(TestCase):
+    """大家族模板拆成年份子页时，父页只算**自己**列举的链接（2026-12-12 巡音流歌反馈）。
+
+    `Template:巡音流歌` 正文只有 `{{巡音流歌/2009}}` … `{{巡音流歌/2026}}`，
+    展开后 620 个链接全来自子页；子页各自已经记过一条创建分，父页再按展开结果算
+    就是重复计分（主模板被记成 +62.00）。
+    """
+
+    def _links(self, text, titles_by_page, existing=()):
+        page = FakePage("Template:巡音流歌", text, ["巡音流歌模板"])
+        page.exists = lambda: True
+        site = mock.Mock()
+
+        def preloadpages(targets, groupsize=50, content=False):
+            for target in targets:
+                target.exists = lambda t=target: t._title in existing
+                target.namespace = lambda: mock.Mock(id=0)
+            return iter([])
+
+        site.preloadpages = preloadpages
+
+        def make_page(site_, title):
+            p = FakePage(title)
+            p.exists = lambda: title in existing
+            p.namespace = lambda: mock.Mock(id=0)
+            return p
+
+        return_value = None
+        with mock.patch.object(pr, "get_site", return_value=site), \
+             mock.patch.object(pr, "get_links_in_template",
+                               side_effect=lambda target: titles_by_page.get(target.title(), [])), \
+             mock.patch.object(pr, "_is_article_title",
+                               side_effect=lambda _, t: not t.startswith("Template:")), \
+             mock.patch.object(pr, "Page", side_effect=make_page):
+            return_value = pr.article_links_in_template(page)
+        return return_value
+
+    def test_subpage_links_are_not_counted_twice(self):
+        links, blue = self._links(
+            "{{巡音流歌/2009}}",
+            {"Template:巡音流歌": ["巡音流歌", "歌甲", "歌乙", "1972"],
+             "Template:巡音流歌/2009": ["歌甲", "歌乙"]},
+            existing=["巡音流歌", "歌甲", "歌乙", "1972"])
+        self.assertEqual(["1972"], links,
+                         "只留父页自己写的；歌甲/歌乙 由 /2009 那行计分")
+        self.assertEqual(["1972", "巡音流歌"], blue)
+
+    def test_template_of_only_subpages_scores_nothing(self):
+        links, blue = self._links(
+            "{{巡音流歌/2009}}",
+            {"Template:巡音流歌": ["巡音流歌", "歌甲", "歌乙"],
+             "Template:巡音流歌/2009": ["歌甲", "歌乙"]},
+            existing=["巡音流歌", "歌甲", "歌乙"])
+        self.assertEqual([], links)
+        self.assertEqual(["巡音流歌"], blue)
+        self.assertLess(len(blue), pr.TEMPLATE_MIN_LINKS,
+                        "只剩导航框标题那个链接，够不上 2 个蓝链，不记分")
+
+    def test_other_transclusions_are_still_expanded(self):
+        links, _ = self._links("{{Navbox|list1 = {{links|歌甲}}}}",
+                               {"Template:巡音流歌": ["歌甲", "歌乙"]},
+                               existing=["歌甲", "歌乙"])
+        self.assertEqual(["歌甲", "歌乙"], links,
+                         "非子页的转写照旧按展开结果算（{{links}} / {{Navbox}}）")
+
 
 
 class ProducerArticleRuleTest(TestCase):

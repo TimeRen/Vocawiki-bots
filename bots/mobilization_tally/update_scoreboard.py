@@ -489,14 +489,15 @@ def relocate_translation_lines(lines: List[str],
     return changes
 
 
-def _drop_empty_category(lines: List[str], user: str) -> None:
+def _drop_empty_category(lines: List[str], user: str,
+                         category: str = TRANSLATION_CATEGORY) -> None:
     """删光了记分行之后，把空掉的 `=== 类别 ===` 小节连标题一起去掉。"""
     found = _find_section(lines, USERNAME_SECTION_LEVEL, username=user)
     if found is None:
         return
     _, body_start, body_end = found
     inside = _find_section(lines, SCORE_SECTION_LEVEL, start=body_start,
-                           stop=body_end, title=TRANSLATION_CATEGORY)
+                           stop=body_end, title=category)
     if inside is None:
         return
     head, start, end = inside
@@ -544,6 +545,7 @@ def rescore_lines(lines: List[str], want, recorded=None, seed_categories=(),
             continue
         _, body_start, body_end = found
         category: Optional[str] = None
+        drop: List[Tuple[int, str]] = []
         for index in range(body_start, min(body_end, len(lines))):
             heading = _heading(lines[index])
             if heading is not None:
@@ -567,9 +569,20 @@ def rescore_lines(lines: List[str], want, recorded=None, seed_categories=(),
                 continue
             points, revid = result
             recorded.setdefault(category, {})[title] = {"points": points, "revid": revid}
+            if category == TEMPLATE_SCORE_CATEGORY and abs(points) <= 1e-9:
+                # 大家族模板重算成 0 分说明它自己一个作品都没列（只转写了年份子页，
+                # 子页各有一行），这一行是重复计分，删掉而不是留个 ＋0.00
+                drop.append((index, category))
+                continue
             if abs(points - current) > 1e-9:
                 lines[index] = _set_line_score(lines[index], points)
                 changes += 1
+        for index, category in reversed(drop):
+            del lines[index]
+            changes += 1
+        if drop:
+            for category in {name for _, name in drop}:
+                _drop_empty_category(lines, user, category)
     return changes, recorded, unrecorded
 
 

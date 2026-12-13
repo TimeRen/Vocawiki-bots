@@ -1027,6 +1027,15 @@ class ProducerTemplateRuleTest(TestCase):
             self.assertTrue(pr.is_navbox_template(page))
         self.assertEqual("Category:初音未来模板", page_cls.call_args.args[1])
 
+    def test_vocalist_template_direct_category_is_a_navbox(self):
+        """`Template:Lily` 直接挂在 `Category:虚拟歌手模板` 下，没有自己的 `Category:Lily模板`。"""
+        page = FakePage("Template:Lily", "", ["缺少文档的模板", pr.VOCALIST_TEMPLATE_CATEGORY])
+        self.assertTrue(pr.is_navbox_template(page))
+        links = [f"歌{i}" for i in range(57)]
+        self.assertEqual("[[Template:Lily]]（+5.70）",
+                         pr.vj_create_producer_template(
+                             _contribution(page, ns=10), links=links, blue=links[:46]))
+
     def test_unknown_template_category_is_not_a_navbox(self):
         page = FakePage("Template:某", "", ["杂项模板"])
         category = mock.Mock()

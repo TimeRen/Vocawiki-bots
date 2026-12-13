@@ -123,10 +123,13 @@ RANKING_CATEGORY_FALLBACK = {
 RANKING_AUXILIARY_SEGMENTS = {"冠军曲", "门番", "成就", "统计", "周刊梗及术语", "片尾环节总结"}
 # 兼容旧代码：单测与文档里还按这个名字引用「主分类」。
 RANKING_CATEGORY = "周刊VOCAL Character & UTAU排行榜"
-# 大家族模板：P主模板直接在 `Category:P主模板`；歌姬模板是 `Category:<歌姬>模板`，
-# 而后者属于 `Category:虚拟歌手模板`（voca.wiki 上没有 moegirl 的「虚拟歌手音乐人模板」）。
-NAVBOX_CATEGORIES = {"P主模板", "虚拟歌手音乐人模板"}
+# 大家族模板：P主模板直接在 `Category:P主模板`；歌姬模板有两种挂法——`Category:<歌姬>模板`
+# （它属于 `Category:虚拟歌手模板`，如 `Category:初音未来模板`），或者**直接**挂在
+# `Category:虚拟歌手模板` 下（2026-12 里贡献页工具建的、以及从萌百搬来的共 50 个都是这种，
+# 例如 `Template:Lily`、`Template:ZOLA PROJECT`）。voca.wiki 上没有 moegirl 的
+# 「虚拟歌手音乐人模板」，留着只为兼容旧数据。
 VOCALIST_TEMPLATE_CATEGORY = "虚拟歌手模板"
+NAVBOX_CATEGORIES = {"P主模板", "虚拟歌手音乐人模板", VOCALIST_TEMPLATE_CATEGORY}
 
 # P主 / 歌姬 / 引擎 / 音乐专辑 / 活动 / 概念 / 用语等条目（`P主` 是 voca.wiki 上的实际分类，
 # moegirl 那边叫「VOCALOID职人」）。2026-12-04 的修订把「演唱会」换成「音乐专辑/活动/概念/
@@ -627,7 +630,11 @@ def article_links_in_template(page: Page) -> tuple:
 
 
 def is_navbox_template(page) -> bool:
-    """大家族模板：P主模板（`Category:P主模板`）或歌姬模板（`Category:<歌姬>模板`→`虚拟歌手模板`）。"""
+    """大家族模板：P主模板（`Category:P主模板`）或歌姬模板。
+
+    歌姬模板认两条路：直接挂在 `Category:虚拟歌手模板` 下（`Template:Lily`），
+    或者挂在 `Category:<歌姬>模板` 下、该分类的父分类是 `虚拟歌手模板`（`Category:初音未来模板`）。
+    """
     categories = category_names(page)
     if categories & NAVBOX_CATEGORIES:
         return True
